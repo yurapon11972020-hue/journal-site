@@ -314,14 +314,20 @@ class PostgresBroadcastStore implements BroadcastStore {
   async withWorkerLock<T>(work: () => Promise<T>): Promise<T | null> {
     await this.ensureReady();
     const client: PoolClient = await this.pool.connect();
-    let locked = false;
+    let transactionOpen = false;
     try {
-      const result = await client.query<{ locked: boolean }>('SELECT pg_try_advisory_lock(73052106) AS locked');
-      locked = result.rows[0]?.locked === true;
-      if (!locked) return null;
-      return await work();
+      // Keep the lock inside a transaction so it is released even when the
+      // DATABASE_URL points to a transaction-pooling proxy.
+      await client.query('BEGIN');
+      transactionOpen = true;
+      const result = await client.query<{ locked: boolean }>('SELECT pg_try_advisory_xact_lock(73052107) AS locked');
+      if (result.rows[0]?.locked !== true) return null;
+      const value = await work();
+      await client.query('COMMIT');
+      transactionOpen = false;
+      return value;
     } finally {
-      if (locked) await client.query('SELECT pg_advisory_unlock(73052106)').catch(() => undefined);
+      if (transactionOpen) await client.query('ROLLBACK').catch(() => undefined);
       client.release();
     }
   }
