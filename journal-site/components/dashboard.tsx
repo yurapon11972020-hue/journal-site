@@ -205,7 +205,13 @@ function formatUpdatedAt(value: string): string {
   if (Number.isNaN(date.getTime())) {
     return '';
   }
-  return date.toLocaleString('ru-RU', { day: 'numeric', month: 'long', hour: '2-digit', minute: '2-digit' });
+  return date.toLocaleString('ru-RU', {
+    day: 'numeric',
+    month: 'long',
+    hour: '2-digit',
+    minute: '2-digit',
+    timeZone: 'Asia/Yekaterinburg',
+  });
 }
 
 /* ------------------------------- экран ------------------------------- */
