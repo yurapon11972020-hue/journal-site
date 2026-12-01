@@ -139,38 +139,36 @@ async function sendToChat(chatId: number): Promise<Outcome> {
 }
 
 async function drainBatch() {
-  const result = await getBroadcastStore().withWorkerLock(async () => {
-    await database().query(`UPDATE journal_announcement_deliveries
-      SET state = 'uncertain', last_error = 'Отправка прервалась; результат неизвестен'
-      WHERE campaign_key = $1 AND state = 'sending' AND available_at < now() - interval '2 minutes'`, [CAMPAIGN]);
-    const claimed = await database().query<{ chat_id: string }>(`WITH next AS (
-        SELECT chat_id FROM journal_announcement_deliveries
-        WHERE campaign_key = $1 AND state = 'pending' AND available_at <= now() AND attempts < 3
-        ORDER BY chat_id FOR UPDATE SKIP LOCKED LIMIT $2
-      )
-      UPDATE journal_announcement_deliveries d
-      SET state = 'sending', attempts = d.attempts + 1, available_at = now()
-      FROM next
-      WHERE d.campaign_key = $1 AND d.chat_id = next.chat_id
-      RETURNING d.chat_id`, [CAMPAIGN, BATCH_SIZE]);
-    const chats = claimed.rows.map((row) => Number(row.chat_id));
-    const batch = { claimed: chats.length, sent: 0, failed: 0, pending: 0, uncertain: 0 };
-    for (let offset = 0; offset < chats.length; offset += 4) {
-      await Promise.all(chats.slice(offset, offset + 4).map(async (chatId) => {
-        const outcome = await sendToChat(chatId);
-        await database().query(`UPDATE journal_announcement_deliveries
-          SET state = $3, sent_at = CASE WHEN $3 = 'sent' THEN now() ELSE sent_at END,
-              available_at = now() + ($4::integer * interval '1 second'),
-              last_error = $5
-          WHERE campaign_key = $1 AND chat_id = $2 AND state = 'sending'`,
-        [CAMPAIGN, chatId, outcome.state, outcome.retryAfter ?? 0, outcome.error?.slice(0, 200) ?? null]);
-        batch[outcome.state] += 1;
-      }));
-      if (offset + 4 < chats.length) await new Promise((resolve) => setTimeout(resolve, 300));
-    }
-    return batch;
-  });
-  return result ?? { claimed: 0, sent: 0, failed: 0, pending: 0, uncertain: 0, busy: true };
+  await database().query(`UPDATE journal_announcement_deliveries
+    SET state = 'uncertain', last_error = 'Отправка прервалась; результат неизвестен'
+    WHERE campaign_key = $1 AND state = 'sending' AND available_at < now() - interval '2 minutes'`, [CAMPAIGN]);
+  // The SQL claim is atomic across instances and keeps each chat in one batch.
+  const claimed = await database().query<{ chat_id: string }>(`WITH next AS (
+      SELECT chat_id FROM journal_announcement_deliveries
+      WHERE campaign_key = $1 AND state = 'pending' AND available_at <= now() AND attempts < 3
+      ORDER BY chat_id FOR UPDATE SKIP LOCKED LIMIT $2
+    )
+    UPDATE journal_announcement_deliveries d
+    SET state = 'sending', attempts = d.attempts + 1, available_at = now()
+    FROM next
+    WHERE d.campaign_key = $1 AND d.chat_id = next.chat_id
+    RETURNING d.chat_id`, [CAMPAIGN, BATCH_SIZE]);
+  const chats = claimed.rows.map((row) => Number(row.chat_id));
+  const batch = { claimed: chats.length, sent: 0, failed: 0, pending: 0, uncertain: 0 };
+  for (let offset = 0; offset < chats.length; offset += 4) {
+    await Promise.all(chats.slice(offset, offset + 4).map(async (chatId) => {
+      const outcome = await sendToChat(chatId);
+      await database().query(`UPDATE journal_announcement_deliveries
+        SET state = $3, sent_at = CASE WHEN $3 = 'sent' THEN now() ELSE sent_at END,
+            available_at = now() + ($4::integer * interval '1 second'),
+            last_error = $5
+        WHERE campaign_key = $1 AND chat_id = $2 AND state = 'sending'`,
+      [CAMPAIGN, chatId, outcome.state, outcome.retryAfter ?? 0, outcome.error?.slice(0, 200) ?? null]);
+      batch[outcome.state] += 1;
+    }));
+    if (offset + 4 < chats.length) await new Promise((resolve) => setTimeout(resolve, 300));
+  }
+  return batch;
 }
 
 export async function GET(request: Request) {
