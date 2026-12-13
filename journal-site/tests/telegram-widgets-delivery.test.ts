@@ -12,6 +12,7 @@ import { widgetJournal } from './helpers/widget-fixture';
 const mocks = vi.hoisted(() => ({
   send: vi.fn(),
   widget: vi.fn(),
+  animation: vi.fn(),
   schedule: vi.fn(),
   rooms: vi.fn(),
 }));
@@ -20,6 +21,7 @@ vi.mock('@/lib/telegram', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/lib/telegram')>()),
   sendNotificationText: mocks.send,
   sendWidget: mocks.widget,
+  sendCardAnimation: mocks.animation,
 }));
 
 vi.mock('@/lib/lecture-sources', async (importOriginal) => ({
@@ -74,6 +76,7 @@ beforeEach(() => {
   settings = new MemorySettings();
   setWidgetSettingsStoreForTests(settings);
   mocks.widget.mockReset().mockResolvedValue('sent');
+  mocks.animation.mockReset().mockResolvedValue('failed');
   mocks.send.mockReset().mockResolvedValue('sent');
   mocks.rooms.mockReset().mockResolvedValue(new Map([['коваленко:др', 'https://eduskp-surgut.store/b/adm-pfh-00g-o3l']]));
 });
@@ -125,6 +128,18 @@ describe('уведомления об оценках карточками', () =
     expect(mocks.widget).not.toHaveBeenCalled();
     expect(mocks.send).toHaveBeenCalledTimes(1);
   });
+
+  it('после отказа HTML присылает GIF с отметкой и считает уведомление доставленным', async () => {
+    storeWithNewFive();
+    mocks.widget.mockResolvedValue('failed');
+    mocks.animation.mockResolvedValue('sent');
+
+    const result = await watchGroup('g1', 'ИСиП-24/1', data);
+
+    expect(result.messages).toBe(1);
+    expect(mocks.animation).toHaveBeenCalledWith(42, expect.stringContaining('Математика'), undefined, expect.objectContaining({ badge: '5' }));
+    expect(mocks.send).not.toHaveBeenCalled();
+  });
 });
 
 describe('напоминания о лекциях карточками', () => {
@@ -158,6 +173,21 @@ describe('напоминания о лекциях карточками', () => 
     expect((await runLectureReminders(NOW)).sent).toBe(1);
     expect(mocks.send).toHaveBeenCalledTimes(1);
     expect(mocks.send.mock.calls[0][1]).toContain('Видеолекция через 10 мин.');
+  });
+
+  it('при отказе HTML отправляет GIF с кнопкой подключения и временем начала', async () => {
+    const store = new FakeLectures();
+    store.subscriptions = [{ chatId: 42, groupName: 'ПД-24/1', video: true, lecture: false }];
+    setLectureStoreForTests(store);
+    mocks.schedule.mockResolvedValue({ groups: ['ПД-24/1'], items: [lesson] });
+    mocks.widget.mockResolvedValue('failed');
+    mocks.animation.mockResolvedValue('sent');
+
+    expect(await runLectureReminders(NOW)).toEqual({ due: 1, sent: 1, failed: 0 });
+    expect(mocks.animation).toHaveBeenCalledWith(42, expect.stringContaining('Видеолекция через 10 мин.'), [[{
+      text: '🎥 Подключиться', url: 'https://eduskp-surgut.store/b/adm-pfh-00g-o3l',
+    }]], expect.objectContaining({ badge: '08:30' }));
+    expect(mocks.send).not.toHaveBeenCalled();
   });
 
   it('конец пары берётся из строки расписания', () => {

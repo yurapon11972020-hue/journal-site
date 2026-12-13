@@ -88,6 +88,8 @@ const TONE_CLASS: Partial<Record<MarkTone, string>> = {
   'valid-absence': 'cv',
 };
 
+const PREVIEW_TONES = { e: 'green', g: 'blue', o: 'amber', b: 'red', v: 'violet', c: 'green', f: 'blue' } as const;
+
 /** Отметки по предмету до изменившегося занятия включительно: последней в ряду стоит новая. */
 function recentMarks(grades: GradeEntry[], columnLabel: string): Array<[string, string]> {
   const index = grades.findIndex((grade) => grade.label === columnLabel);
@@ -128,5 +130,15 @@ export function gradeAlertWidget(change: JournalChange, data: JournalData | null
   });
   if (!html) return null;
 
-  return { html, caption: clampCaption([escapeHtml(parts.text)]) };
+  const average = round2(subject?.average);
+  return {
+    html,
+    caption: clampCaption([escapeHtml(parts.text)]),
+    preview: {
+      title: 'Отметка в журнале',
+      badge: code === 'c' ? '✓' : parts.afterText,
+      tone: PREVIEW_TONES[code as keyof typeof PREVIEW_TONES] ?? 'slate',
+      lines: [change.subject, shortName(change.studentName), average === null ? '' : `Средний балл: ${average.toFixed(2).replace('.', ',')}`],
+    },
+  };
 }

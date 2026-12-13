@@ -1,6 +1,7 @@
+import sharp from 'sharp';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { resetWidgetApiPauseForTests, sendNotificationText, sendWidget, widgetDeliveryNote } from '@/lib/telegram';
+import { resetWidgetApiPauseForTests, sendCardAnimation, sendNotificationText, sendWidget, widgetDeliveryNote } from '@/lib/telegram';
 
 const fetchMock = vi.fn();
 const MAIN = 'https://api.telegram.org/bot123:abc/sendWidget';
@@ -18,6 +19,7 @@ beforeEach(() => {
   resetWidgetApiPauseForTests();
   vi.stubGlobal('fetch', fetchMock);
   vi.spyOn(console, 'error').mockImplementation(() => undefined);
+  vi.spyOn(console, 'info').mockImplementation(() => undefined);
 });
 
 afterEach(() => {
@@ -48,7 +50,7 @@ describe('отправка карточки (sendWidget)', () => {
       .mockResolvedValueOnce(sent()).mockResolvedValueOnce(sent());
 
     expect(await sendWidget(42, WIDGET)).toBe('failed');
-    expect(widgetDeliveryNote()).toContain('Telegram запретил HTML-карточку в этом чате');
+    expect(widgetDeliveryNote()).toContain('Telegram отклонил HTML-карточку');
     expect(await sendWidget(42, WIDGET)).toBe('failed');
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(await sendWidget(43, WIDGET)).toBe('sent');
@@ -96,6 +98,29 @@ describe('отправка карточки (sendWidget)', () => {
   it('до первой карточки так и говорит', () => {
     expect(widgetDeliveryNote()).toBe('С последнего перезапуска сервера карточек ещё не отправлялось.');
   });
+});
+
+it('передаёт анимацию в sendAnimation вместе с полной подписью и кнопками', async () => {
+  fetchMock.mockResolvedValueOnce(sent());
+  const caption = '<b>Лекция в 08:30</b>\nЭлектронный журнал';
+  const buttons = [[{ text: 'Подключиться', url: 'https://example.com/room' }]];
+
+  expect(await sendCardAnimation(42, caption, buttons)).toBe('sent');
+
+  const [url, request] = fetchMock.mock.calls[0];
+  expect(url).toBe('https://api.telegram.org/bot123:abc/sendAnimation');
+  expect(request.headers).toBeUndefined();
+  const form = request.body as FormData;
+  expect(form.get('caption')).toBe(caption);
+  expect(form.get('protect_content')).toBe('true');
+  expect(JSON.parse(form.get('reply_markup') as string)).toEqual({ inline_keyboard: buttons });
+  const gif = form.get('animation') as Blob;
+  expect(gif.type).toBe('image/gif');
+  const metadata = await sharp(Buffer.from(await gif.arrayBuffer()), { animated: true }).metadata();
+  expect(metadata.format).toBe('gif');
+  expect(metadata.pages).toBeGreaterThan(1);
+  expect(await sendCardAnimation(42, `<b>${'я'.repeat(1025)}</b>`)).toBe('failed');
+  expect(fetchMock).toHaveBeenCalledTimes(1);
 });
 
 it('отличает лимит Telegram от блокировки бота и тайм-аута', async () => {
