@@ -1,12 +1,9 @@
-import type { AnimationPreview } from './widgets/animation';
-
 const TELEGRAM_API = 'https://api.telegram.org';
 
 export interface InlineButton {
   text: string;
   callback_data?: string;
   web_app?: { url: string };
-  url?: string;
 }
 
 export function getBotToken(): string {
@@ -31,16 +28,15 @@ interface TelegramCall<T> {
 
 async function tgCall<T>(
   method: string,
-  payload: Record<string, unknown> | FormData,
+  payload: Record<string, unknown>,
   timeoutMs?: number,
 ): Promise<TelegramCall<T>> {
   const token = getBotToken();
-  const multipart = payload instanceof FormData;
   try {
     const response = await fetch(`${TELEGRAM_API}/bot${token}/${method}`, {
       method: 'POST',
-      headers: multipart ? undefined : { 'Content-Type': 'application/json' },
-      body: multipart ? payload : JSON.stringify(payload),
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
       cache: 'no-store',
       signal: timeoutMs ? AbortSignal.timeout(timeoutMs) : undefined,
     });
@@ -70,7 +66,6 @@ async function tg<T = unknown>(method: string, payload: Record<string, unknown>,
 export interface WidgetPayload {
   html: string;
   caption?: string;
-  preview?: AnimationPreview;
 }
 
 /** Не повторяем запрос на каждое сообщение, если Telegram временно не принимает карточки. */
@@ -81,7 +76,6 @@ interface WidgetApiState {
   pausedUntil: number;
   chatPauses: Map<number, number>;
   lastAttempt: { at: number; ok: boolean; chatId: number; description: string } | null;
-  animationConfirmed?: boolean;
 }
 
 /** Общее на процесс: уведомления и бот могут жить в разных сборках Next.js. */
@@ -94,8 +88,8 @@ function widgetApi(): WidgetApiState {
 
 /**
  * Итог отправки карточки:
- * sent — Telegram её принял; failed — не принял, можно использовать следующий формат;
- * unknown — карточка могла дойти, следующий формат стал бы повтором.
+ * sent — Telegram её принял; failed — не принял, можно слать текст;
+ * unknown — ответа не дождались: карточка могла дойти, и текст стал бы повтором.
  */
 export type WidgetDelivery = 'sent' | 'failed' | 'unknown';
 
@@ -144,43 +138,6 @@ export async function sendWidget(
   return 'failed';
 }
 
-/** Поддерживаемый Telegram GIF для чатов, где HTML-виджет отклонён. */
-export async function sendCardAnimation(
-  chatId: number,
-  caption: string,
-  buttons?: InlineButton[][],
-  preview?: AnimationPreview,
-): Promise<WidgetDelivery> {
-  if (chatId <= 0) return 'failed';
-
-  let gif: Buffer | null;
-  try {
-    const { renderCardAnimation } = await import('./widgets/animation');
-    gif = await renderCardAnimation(caption, preview);
-  } catch (error) {
-    console.error('[карточки] Не удалось собрать GIF:', error);
-    return 'failed';
-  }
-  if (!gif) return 'failed';
-
-  const form = new FormData();
-  form.set('chat_id', String(chatId));
-  form.set('animation', new Blob([new Uint8Array(gif)], { type: 'image/gif' }), 'journal.gif');
-  form.set('caption', caption);
-  form.set('parse_mode', 'HTML');
-  form.set('protect_content', 'true');
-  if (buttons) form.set('reply_markup', JSON.stringify({ inline_keyboard: buttons }));
-
-  const { result, status } = await tgCall('sendAnimation', form, 8_000);
-  if (result !== null) {
-    const state = widgetApi();
-    if (!state.animationConfirmed) console.info('[карточки] Telegram принял GIF через sendAnimation.');
-    state.animationConfirmed = true;
-    return 'sent';
-  }
-  return status === 0 || (status >= 200 && status < 300) ? 'unknown' : 'failed';
-}
-
 /** Что было с последней карточкой — для владельца бота (команда /widgets). */
 export function widgetDeliveryNote(now = Date.now()): string {
   const state = widgetApi();
@@ -193,7 +150,7 @@ export function widgetDeliveryNote(now = Date.now()): string {
   }
   const pausedUntil = Math.max(state.pausedUntil, state.chatPauses.get(attempt.chatId) ?? 0);
   if (attempt.description.includes(WIDGET_NOT_ALLOWED)) {
-    return `В ${time} Telegram отклонил HTML-карточку (${WIDGET_NOT_ALLOWED}). Для этого чата бот использует GIF или текст с кнопками.`;
+    return `В ${time} Telegram запретил HTML-карточку в этом чате (${WIDGET_NOT_ALLOWED}). Здесь бот использует текст с кнопками. /widgets test повторит проверку.`;
   }
   const pause = pausedUntil > now
     ? ` Пока бот шлёт обычные сообщения и попробует снова через ${Math.ceil((pausedUntil - now) / 60_000)} мин.`
@@ -201,13 +158,12 @@ export function widgetDeliveryNote(now = Date.now()): string {
   return `Последняя попытка в ${time} не удалась: Telegram ответил «${escapeHtml(attempt.description)}».${pause}`;
 }
 
-/** Только для тестов: забыть паузу и последнюю попытку. */
+/** Только для тестов: забыть паузу, выбранный сервер и последнюю попытку. */
 export function resetWidgetApiPauseForTests(): void {
   const state = widgetApi();
   state.pausedUntil = 0;
   state.chatPauses.clear();
   state.lastAttempt = null;
-  state.animationConfirmed = false;
 }
 
 export async function sendMessage(chatId: number, text: string, buttons?: InlineButton[][]): Promise<void> {

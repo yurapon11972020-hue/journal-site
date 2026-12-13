@@ -93,12 +93,6 @@ export function lectureWidget(input: LectureWidgetInput): WidgetMessage | null {
 
   return {
     html,
-    preview: {
-      title: input.video ? 'Видеолекция' : 'Лекция',
-      badge: input.time.split(/[-–]/u)[0].trim(),
-      tone: input.video ? 'violet' : 'amber',
-      lines: [input.subject, [input.group, teachers, input.video ? '' : input.room].filter(Boolean).join(' · ')],
-    },
     caption: clampCaption([
       `${input.video ? '🎥 <b>Видеолекция</b>' : '📚 <b>Лекция</b>'} · ${escapeHtml(truncate(input.time, 20))}`,
       escapeHtml(truncate(input.subject, 200)),
