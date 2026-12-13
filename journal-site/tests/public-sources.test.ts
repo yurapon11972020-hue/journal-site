@@ -20,6 +20,8 @@ const ISIP_R_24_1_NEW = 'https://disk.yandex.ru/d/AHWThZMsG2LgWw';
 const ISIP_R_24_1_OLD = 'https://disk.yandex.ru/i/jr0lr00cUQp0FQ';
 const PD_24_1 = 'https://disk.yandex.ru/i/pTtJyYNVAxv_9w';
 const PD_24_2 = 'https://disk.yandex.ru/i/DqRcoPsqQh233g';
+const PD_25_1_OLD = 'https://disk.yandex.ru/i/NIRLGEBZ9kcE8g';
+const PD_25_1_NEW = 'https://disk.yandex.ru/d/x041abF0003swg';
 /** Ссылка, по которой Яндекс отвечает «не найдено»: файл удалили или ссылку пересоздали. */
 const GONE = 'https://disk.yandex.ru/i/gonegonegone01';
 const ORIGINAL_GROUP_URLS = [
@@ -30,7 +32,7 @@ const ORIGINAL_GROUP_URLS = [
   'https://disk.yandex.ru/i/WtnnnWnxsUUoZw',
   'https://disk.yandex.ru/i/kORWvg2JaCqGQw',
   'https://disk.yandex.ru/i/mzbfhA6hE_MWSA',
-  'https://disk.yandex.ru/i/NIRLGEBZ9kcE8g',
+  PD_25_1_OLD,
 ];
 
 const fileNames: Record<string, string> = {
@@ -38,6 +40,7 @@ const fileNames: Record<string, string> = {
   [FILE_B]: 'ИСиП-24-9.xlsx',
   [PD_24_1]: 'ПД-24-1.xlsx',
   [PD_24_2]: 'ПД-24-2.xlsx',
+  [PD_25_1_NEW]: 'ПД-25-1.xlsx',
   [ISIP_R_24_1_NEW]: 'ИСиП(Р)-24-1 (версия от 14.10.2026 08:28:32).xlsx',
   ...Object.fromEntries(ORIGINAL_GROUP_URLS.map((url, index) => [url, `Группа-${index + 1}.xlsx`])),
 };
@@ -230,6 +233,25 @@ describe('список групп из публичных ссылок', () => {
     process.env.YANDEX_DISK_PUBLIC_URLS = `${ISIP_R_24_1_NEW},${ISIP_R_24_1_OLD}`;
     expect(getPublicSourcesInfo().linkCount).toBe(1);
     expect((await listJournalFiles())[0].id).toBe('X0p3qpi4K5zZhKZU');
+  });
+
+  it('открывает ПД-25/1 по прежнему ID, пока в Render указана сломанная ссылка', async () => {
+    process.env.YANDEX_DISK_PUBLIC_URLS = PD_25_1_OLD;
+    metaDownFor.add(PD_25_1_OLD);
+
+    const groups = await listJournalFiles();
+    expect(groups).toHaveLength(1);
+    expect(groups[0]).toMatchObject({
+      id: 'AUdmADooLxxqFu79',
+      groupName: 'ПД-25/1',
+      fileName: 'ПД-25-1.xlsx',
+    });
+    const workbook = await loadJournalFile(groups[0].filePath);
+    expect(markerOf(workbook.buffer)).toBe(`${PD_25_1_NEW}::`);
+
+    process.env.YANDEX_DISK_PUBLIC_URLS = `${PD_25_1_NEW},${PD_25_1_OLD}`;
+    expect(getPublicSourcesInfo().linkCount).toBe(1);
+    expect((await listJournalFiles())[0].id).toBe('AUdmADooLxxqFu79');
   });
 
   it('одна ссылка даёт одну группу', async () => {

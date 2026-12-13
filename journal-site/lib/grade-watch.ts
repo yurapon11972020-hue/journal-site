@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 
 import { getJournalDataByPath, getJournalGroups } from '@/lib/journal';
 import { describeChange, type JournalChange } from '@/lib/notify-messages';
+import { PUBLIC_JOURNAL_REPLACEMENTS } from '@/lib/public-journal-replacements';
 import { getSubscriptionStore, type MarksSnapshot, type Subscription, type SubscriptionStore } from '@/lib/subscriptions';
 import { sendMessage, sendWidget } from '@/lib/telegram';
 import type { JournalData } from '@/lib/types';
@@ -12,11 +13,8 @@ import type { WidgetMessage } from '@/lib/widgets/kit';
 /** Больше этого за один проход не шлём — защита от лавины после сбоя. */
 const MAX_MESSAGES_PER_RUN = 60;
 
-/** Прежний ID группы сохраняется при замене недоступного файла Яндекс.Диска. */
-const REPLACED_ISIP_R_GROUP_ID = 'X0p3qpi4K5zZhKZU';
-const REPLACED_ISIP_R_SOURCE = 'https://disk.yandex.ru/d/AHWThZMsG2LgWw';
 /** Не является ключом оценки: diffSnapshots пропускает его при сравнении. */
-const ISIP_R_SOURCE_MARKER = '__journal_source_and_roster__';
+const SOURCE_MARKER = '__journal_source_and_roster__';
 /** Отпечаток списка студентов: номер строки и имя. Тоже не ключ оценки. */
 const ROSTER_MARKER = '__roster__';
 
@@ -25,9 +23,9 @@ function normalizedStudentName(name: string): string {
 }
 
 /** Перестановка строк или переименование листов требует нового исходного снимка. */
-function isipRSourceVersion(data: JournalData): string {
+function replacementSourceVersion(url: string, data: JournalData): string {
   return crypto.createHash('sha256').update(JSON.stringify([
-    REPLACED_ISIP_R_SOURCE,
+    url,
     data.students.map((student) => [student.id, normalizedStudentName(student.name)]),
     data.subjects.map((subject) => [subject.sheetName, subject.subjectName]),
   ])).digest('hex');
@@ -258,15 +256,15 @@ async function firstDelivery(store: SubscriptionStore, chatId: number, fingerpri
  */
 export async function watchGroup(groupId: string, groupName: string, data: JournalData): Promise<WatchResult> {
   const store = getSubscriptionStore();
+  const replacement = PUBLIC_JOURNAL_REPLACEMENTS.find((source) => source.groupId === groupId);
   const current = buildSnapshot(data);
   current[ROSTER_MARKER] = rosterVersion(data);
-  if (groupId === REPLACED_ISIP_R_GROUP_ID) {
-    current[ISIP_R_SOURCE_MARKER] = isipRSourceVersion(data);
+  if (replacement) {
+    current[SOURCE_MARKER] = replacementSourceVersion(replacement.url, data);
   }
   const previous = await store.readSnapshot(groupId);
 
-  if (!previous || (groupId === REPLACED_ISIP_R_GROUP_ID &&
-      previous[ISIP_R_SOURCE_MARKER] !== current[ISIP_R_SOURCE_MARKER])) {
+  if (!previous || (replacement && previous[SOURCE_MARKER] !== current[SOURCE_MARKER])) {
     await store.writeSnapshot(groupId, current);
     return { groupId, groupName, baseline: true, changes: 0, messages: 0 };
   }
@@ -291,7 +289,7 @@ export async function watchGroup(groupId: string, groupName: string, data: Journ
 
   const moved = movedMarks(changes);
   const savedSubscriptions = await store.listByGroup(groupId);
-  const subscriptions = groupId === REPLACED_ISIP_R_GROUP_ID
+  const subscriptions = replacement
     ? subscriptionsForCurrentRoster(savedSubscriptions, data)
     : savedSubscriptions;
   let sent = 0;
