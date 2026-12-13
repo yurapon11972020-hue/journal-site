@@ -11,7 +11,6 @@ import { widgetJournal } from './helpers/widget-fixture';
 
 const mocks = vi.hoisted(() => ({
   send: vi.fn(),
-  sendChecked: vi.fn(),
   widget: vi.fn(),
   schedule: vi.fn(),
   rooms: vi.fn(),
@@ -19,8 +18,7 @@ const mocks = vi.hoisted(() => ({
 
 vi.mock('@/lib/telegram', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/lib/telegram')>()),
-  sendMessage: mocks.send,
-  sendMessageChecked: mocks.sendChecked,
+  sendNotificationText: mocks.send,
   sendWidget: mocks.widget,
 }));
 
@@ -76,8 +74,7 @@ beforeEach(() => {
   settings = new MemorySettings();
   setWidgetSettingsStoreForTests(settings);
   mocks.widget.mockReset().mockResolvedValue('sent');
-  mocks.send.mockReset().mockResolvedValue(undefined);
-  mocks.sendChecked.mockReset().mockResolvedValue(true);
+  mocks.send.mockReset().mockResolvedValue('sent');
   mocks.rooms.mockReset().mockResolvedValue(new Map([['коваленко:др', 'https://eduskp-surgut.store/b/adm-pfh-00g-o3l']]));
 });
 
@@ -144,7 +141,7 @@ describe('напоминания о лекциях карточками', () => 
     mocks.schedule.mockResolvedValue({ groups: ['ПД-24/1'], items: [lesson] });
 
     expect(await runLectureReminders(NOW)).toEqual({ due: 1, sent: 1, failed: 0 });
-    expect(mocks.sendChecked).not.toHaveBeenCalled();
+    expect(mocks.send).not.toHaveBeenCalled();
     const widget = mocks.widget.mock.calls[0][1];
     expect(widget.caption).toContain('<a href="https://eduskp-surgut.store/b/adm-pfh-00g-o3l">🎥 Подключиться</a>');
     expect(widget.html).toContain(String(Date.parse('2026-10-20T03:30:00.000Z')));
@@ -159,8 +156,8 @@ describe('напоминания о лекциях карточками', () => 
     mocks.widget.mockResolvedValue('failed');
 
     expect((await runLectureReminders(NOW)).sent).toBe(1);
-    expect(mocks.sendChecked).toHaveBeenCalledTimes(1);
-    expect(mocks.sendChecked.mock.calls[0][1]).toContain('Видеолекция через 10 мин.');
+    expect(mocks.send).toHaveBeenCalledTimes(1);
+    expect(mocks.send.mock.calls[0][1]).toContain('Видеолекция через 10 мин.');
   });
 
   it('конец пары берётся из строки расписания', () => {

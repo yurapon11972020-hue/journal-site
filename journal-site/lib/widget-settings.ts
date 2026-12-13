@@ -124,6 +124,7 @@ export async function widgetsEnabledGlobally(): Promise<boolean> {
 
 /** Выбор этого чата; null — карточки выключены для всех и кнопку показывать незачем. */
 export async function chatWidgetsState(chatId: number): Promise<boolean | null> {
+  if (chatId <= 0) return null;
   if (!(await widgetsEnabledGlobally())) return null;
   try {
     return (await getWidgetSettingsStore().get(`chat:${chatId}`)) !== false;

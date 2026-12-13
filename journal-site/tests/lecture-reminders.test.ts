@@ -24,7 +24,7 @@ vi.mock('@/lib/lecture-sources', async (importOriginal) => ({
 
 vi.mock('@/lib/telegram', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/lib/telegram')>()),
-  sendMessageChecked: mocks.send,
+  sendNotificationText: mocks.send,
 }));
 
 class FakeLectureStore implements LectureStore {
@@ -79,7 +79,7 @@ describe('напоминания о лекциях', () => {
     setLectureStoreForTests(store);
     mocks.schedule.mockReset().mockResolvedValue({ groups: ['ПД-24/1'], items: [] });
     mocks.rooms.mockReset().mockResolvedValue(new Map([['коваленко:др', 'https://eduskp-surgut.store/b/adm-pfh-00g-o3l']]));
-    mocks.send.mockReset().mockResolvedValue(true);
+    mocks.send.mockReset().mockResolvedValue('sent');
   });
 
   afterEach(() => {
@@ -123,7 +123,7 @@ describe('напоминания о лекциях', () => {
   it('после ошибки Telegram освобождает напоминание для повторной попытки', async () => {
     store.subscriptions = [{ chatId: 42, groupName: 'ПД-24/1', video: true, lecture: false }];
     mocks.schedule.mockResolvedValue({ groups: ['ПД-24/1'], items: [lesson()] });
-    mocks.send.mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+    mocks.send.mockResolvedValueOnce('retry').mockResolvedValueOnce('sent');
 
     expect(await runLectureReminders(NOW)).toEqual({ due: 1, sent: 0, failed: 1 });
     expect(await runLectureReminders(NOW)).toEqual({ due: 1, sent: 1, failed: 0 });

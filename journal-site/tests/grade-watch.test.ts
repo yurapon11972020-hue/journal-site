@@ -12,8 +12,9 @@ vi.mock('@/lib/telegram', async () => {
   const actual = await vi.importActual<typeof import('@/lib/telegram')>('@/lib/telegram');
   return {
     ...actual,
-    sendMessage: async (chatId: number, text: string) => {
+    sendNotificationText: async (chatId: number, text: string) => {
       sent.push({ chatId, text });
+      return 'sent';
     },
   };
 });

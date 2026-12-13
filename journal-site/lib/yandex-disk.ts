@@ -17,8 +17,8 @@ const PUBLIC_CACHE_PATH_PREFIX = '__yandex_public_cache__::';
 const PUBLIC_CACHE_META_FILE = 'latest.json';
 const PUBLIC_CACHE_GROUPS_FILE = 'groups.json';
 const DEFAULT_PUBLIC_CACHE_INTERVAL_MINUTES = 30;
-// В действующем Render может остаться вручную заданный список из восьми групп.
-// Для этого известного списка подключаем также две ранее присланные группы ПД-24.
+// В действующем Render может остаться исходный список из восьми групп.
+// В этом случае подключаем также ПД-24/1.
 const ORIGINAL_GROUP_PUBLIC_URLS = [
   'https://disk.yandex.ru/i/jr0lr00cUQp0FQ',
   'https://disk.yandex.ru/i/QZZ5ghsJ_w7xAg',
@@ -29,14 +29,13 @@ const ORIGINAL_GROUP_PUBLIC_URLS = [
   'https://disk.yandex.ru/i/mzbfhA6hE_MWSA',
   'https://disk.yandex.ru/i/NIRLGEBZ9kcE8g',
 ];
-const ADDITIONAL_GROUP_PUBLIC_URLS = [
-  'https://disk.yandex.ru/i/pTtJyYNVAxv_9w',
-  'https://disk.yandex.ru/i/DqRcoPsqQh233g',
-];
+const PD_24_1_PUBLIC_URL = 'https://disk.yandex.ru/i/pTtJyYNVAxv_9w';
+// Яндекс удалил эту публикацию. Старые настройки Render могут ещё содержать ссылку.
+const RETIRED_PD_24_2_PUBLIC_URL = 'https://disk.yandex.ru/i/DqRcoPsqQh233g';
 
 function hasUnrevertedRenderSettings(): boolean {
   const configured = process.env.YANDEX_DISK_PUBLIC_URLS || process.env.YANDEX_DISK_PUBLIC_KEYS || '';
-  return ADDITIONAL_GROUP_PUBLIC_URLS.every((url) => configured.includes(url));
+  return configured.includes(PD_24_1_PUBLIC_URL) && configured.includes(RETIRED_PD_24_2_PUBLIC_URL);
 }
 const DEFAULT_PUBLIC_CACHE_MAX_FILES = 2;
 const MAX_PUBLIC_FOLDER_DEPTH = 3;
@@ -324,17 +323,17 @@ function getPublicSources(): PublicSourceConfig[] {
     );
   }
 
-  const sources = parsePublicSourceList(raw).map((source) => {
-    const replacement = publicJournalReplacementForLink(source.publicKey);
-    return replacement ? { ...source, publicKey: replacement.url, label: replacement.groupName } : source;
-  });
+  const sources = parsePublicSourceList(raw)
+    .filter((source) => source.publicKey.replace(/\/+$/, '') !== RETIRED_PD_24_2_PUBLIC_URL)
+    .map((source) => {
+      const replacement = publicJournalReplacementForLink(source.publicKey);
+      return replacement ? { ...source, publicKey: replacement.url, label: replacement.groupName } : source;
+    });
   const configuredKeys = new Set(sources.map((source) => source.publicKey));
-  if (ORIGINAL_GROUP_PUBLIC_URLS.every((url) => configuredKeys.has(publicJournalReplacementForLink(url)?.url ?? url))) {
-    for (const url of ADDITIONAL_GROUP_PUBLIC_URLS) {
-      if (!configuredKeys.has(url)) {
-        sources.push({ publicKey: url });
-      }
-    }
+  if (!configuredKeys.has(PD_24_1_PUBLIC_URL) && ORIGINAL_GROUP_PUBLIC_URLS.every(
+    (url) => configuredKeys.has(publicJournalReplacementForLink(url)?.url ?? url),
+  )) {
+    sources.push({ publicKey: PD_24_1_PUBLIC_URL });
   }
 
   if (!sources.length) {
@@ -1215,6 +1214,7 @@ export async function startJournalCache(): Promise<void> {
   for (let attempt = 1; attempt <= 3; attempt += 1) {
     try {
       await refreshAllPublicJournals({ force: true });
+      if (process.env.TELEGRAM_BOT_TOKEN?.trim()) await runGradeWatchSafely();
       return;
     } catch (error) {
       if (attempt === 3) {

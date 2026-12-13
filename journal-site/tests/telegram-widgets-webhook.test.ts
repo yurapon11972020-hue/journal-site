@@ -7,6 +7,7 @@ import { widgetJournal } from './helpers/widget-fixture';
 
 const mocks = vi.hoisted(() => ({
   send: vi.fn(),
+  sendChecked: vi.fn(),
   edit: vi.fn(),
   answer: vi.fn(),
   remove: vi.fn(),
@@ -24,6 +25,7 @@ vi.mock('@/lib/journal', () => ({
 vi.mock('@/lib/telegram', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/lib/telegram')>()),
   sendMessage: mocks.send,
+  sendMessageChecked: mocks.sendChecked,
   editMessage: mocks.edit,
   answerCallback: mocks.answer,
   deleteMessage: mocks.remove,
@@ -75,6 +77,7 @@ beforeEach(() => {
   ]);
   mocks.data.mockResolvedValue(widgetJournal());
   mocks.widget.mockResolvedValue('sent');
+  mocks.sendChecked.mockResolvedValue(true);
   mocks.edit.mockResolvedValue(true);
   mocks.remove.mockResolvedValue(true);
   mocks.markup.mockResolvedValue(true);
@@ -153,8 +156,18 @@ describe('бот с анимированными карточками', () => {
     await click('s:0', { text: undefined, widget: { is_copy: false } });
 
     expect(mocks.edit).not.toHaveBeenCalled();
-    expect(mocks.send.mock.calls[0][1]).toContain('Студенты');
+    expect(mocks.sendChecked.mock.calls[0][1]).toContain('Студенты');
     expect(mocks.remove).toHaveBeenCalledWith(42, 100);
+  });
+
+  it('оставляет старое меню, если Telegram отклонил карточку и текст', async () => {
+    mocks.widget.mockResolvedValue('failed');
+    mocks.sendChecked.mockResolvedValue(false);
+
+    await click('s:0', { text: undefined, widget: { is_copy: false } });
+
+    expect(mocks.sendChecked).toHaveBeenCalledTimes(1);
+    expect(mocks.remove).not.toHaveBeenCalled();
   });
 
   it('галочки предметов под карточкой меняются на месте, без новой карточки', async () => {

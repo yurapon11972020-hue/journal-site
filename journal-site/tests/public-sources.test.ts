@@ -272,7 +272,7 @@ describe('список групп из публичных ссылок', () => {
     expect(new Set(groups.map((group) => group.id)).size).toBe(2);
   });
 
-  it('показывает обе группы ПД-24, если их ссылки уже есть в Render', async () => {
+  it('пропускает старую недоступную ссылку ПД-24/2 из настроек Render', async () => {
     process.env.YANDEX_DISK_PUBLIC_URLS = [
       FILE_A,
       PD_24_1,
@@ -280,22 +280,25 @@ describe('список групп из публичных ссылок', () => {
       PD_24_2,
     ].join(',');
 
-    expect(getPublicSourcesInfo().linkCount).toBe(4);
+    const callsBefore = fakeFetch.mock.calls.length;
+    expect(getPublicSourcesInfo().linkCount).toBe(3);
     const groups = await listJournalFiles();
-    expect(groups.map((group) => group.groupName)).toEqual(['ИСиП-24/9', 'ИСиП-25/9', 'ПД-24/1', 'ПД-24/2']);
+    expect(groups.map((group) => group.groupName)).toEqual(['ИСиП-24/9', 'ИСиП-25/9', 'ПД-24/1']);
+    expect(fakeFetch.mock.calls.slice(callsBefore).some(([input]) =>
+      String(input).includes(encodeURIComponent(PD_24_2)),
+    )).toBe(false);
   });
 
-  it('добавляет обе группы ПД-24 к восьми ссылкам действующего Render без дублей', async () => {
+  it('добавляет ПД-24/1 к восьми исходным ссылкам без дублей', async () => {
     process.env.YANDEX_DISK_PUBLIC_URLS = ORIGINAL_GROUP_URLS.join(',');
 
-    expect(getPublicSourcesInfo().linkCount).toBe(10);
+    expect(getPublicSourcesInfo().linkCount).toBe(9);
     const groups = await listJournalFiles();
-    expect(groups).toHaveLength(10);
+    expect(groups).toHaveLength(9);
     expect(groups.map((group) => group.groupName)).toContain('ПД-24/1');
-    expect(groups.map((group) => group.groupName)).toContain('ПД-24/2');
 
     process.env.YANDEX_DISK_PUBLIC_URLS = [...ORIGINAL_GROUP_URLS, PD_24_1, PD_24_2].join(',');
-    expect(getPublicSourcesInfo().linkCount).toBe(10);
+    expect(getPublicSourcesInfo().linkCount).toBe(9);
   });
 
   // Ровно та ошибка, что случилась на боевом сервере: список вписали в старую переменную.
