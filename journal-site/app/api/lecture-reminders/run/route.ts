@@ -17,11 +17,11 @@ export async function POST(request: Request) {
   }
 
   try {
-    await runLectureReminders();
+    const result = await runLectureReminders();
     void kickBroadcastDrain().catch((error) => {
       console.error('[broadcast] Проверка очереди не удалась:', error);
     });
-    return NextResponse.json({ ok: true });
+    return NextResponse.json({ ok: true, ...result });
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     console.error(`[lecture-reminders] Scheduled check failed: ${message}`);

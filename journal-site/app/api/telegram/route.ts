@@ -16,6 +16,7 @@ import {
   getWebhookSecret,
   safeCompare,
   sendMessage,
+  sendMessageChecked,
   sendWidget,
   widgetDeliveryNote,
   type InlineButton,
@@ -50,7 +51,6 @@ import {
   setGlobalWidgets,
   widgetsAllowedByEnv,
   widgetsEnabledFor,
-  widgetsEnabledGlobally,
 } from '@/lib/widget-settings';
 import { calculatorWidget } from '@/lib/widgets/calculator';
 import type { WidgetMessage } from '@/lib/widgets/kit';
@@ -108,6 +108,7 @@ function gradeWatchStatus(): string {
   const restructured = run.results.filter((item) => item.restructured).map((item) => item.groupName);
   return [
     `🔔 Последняя проверка оценок в ${time}: групп ${run.results.length}, изменений ${total((item) => item.changes)}, отправлено ${total((item) => item.messages)}.`,
+    `Отказов Telegram: ${total((item) => item.failed)}, без подтверждения: ${total((item) => item.uncertain)}, отложено отметок: ${total((item) => item.pending)}.`,
     `Повторов не отправлено: ${total((item) => item.duplicates)}, отметок с поправленной датой: ${total((item) => item.moved)}.`,
     restructured.length ? `Журнал перестроен, снимок обновлён без рассылки: ${restructured.map(escapeHtml).join(', ')}.` : '',
   ].filter(Boolean).join('\n');
@@ -146,10 +147,12 @@ async function widgetCommandReply(chatId: number, argument?: string): Promise<st
   if (!widgetsAllowedByEnv()) {
     return '🎨 Анимированные карточки выключены переменной TELEGRAM_WIDGETS на сервере — бот присылает обычные сообщения.';
   }
-  const state = (await widgetsEnabledGlobally())
+  const chatState = await chatWidgetsState(chatId);
+  const state = chatState !== null
     ? '🎨 Анимированные карточки включены для всех. Выключить: /widgets off'
     : '🎨 Анимированные карточки выключены для всех — бот присылает обычные сообщения, как раньше. Включить: /widgets on';
-  return `${state}\n\n${widgetDeliveryNote()}\nПроверить сейчас: /widgets test`;
+  const chatNote = chatState === false ? '\nВ этом чате карточки выключены кнопкой в меню.' : '';
+  return `${state}${chatNote}\n\n${widgetDeliveryNote()}\nПроверить сейчас: /widgets test`;
 }
 
 /** Рассылка включается только при ID владельца и пароле в окружении Render. */
@@ -652,9 +655,12 @@ async function showScreen(
   if (source && !source.fromWidget && await editMessage(chatId, source.messageId, screen.text, screen.buttons)) {
     return;
   }
-  await sendMessage(chatId, screen.text, screen.buttons);
-  // Текст карточки не отредактировать: новый экран пришёл отдельно, а её убираем.
-  if (source?.fromWidget) await deleteMessage(chatId, source.messageId);
+  if (source?.fromWidget) {
+    // Убираем карточку только после подтверждения доставки нового экрана.
+    if (await sendMessageChecked(chatId, screen.text, screen.buttons)) await deleteMessage(chatId, source.messageId);
+  } else {
+    await sendMessage(chatId, screen.text, screen.buttons);
+  }
 }
 
 export async function POST(request: Request) {

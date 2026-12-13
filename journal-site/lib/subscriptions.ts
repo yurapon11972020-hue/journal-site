@@ -22,10 +22,12 @@ export interface SubscriptionStore {
   readSnapshot(groupId: string): Promise<MarksSnapshot | null>;
   writeSnapshot(groupId: string, marks: MarksSnapshot): Promise<void>;
   /**
-   * Отмечает, что чат получил уведомление с этим отпечатком.
-   * true — впервые, можно отправлять; false — уже получал, повтор не нужен.
+   * Резервирует отправку с этим отпечатком, чтобы параллельный проход не создал дубль.
+   * true — можно отправлять; false — отправка уже зарезервирована.
    */
   claimNotification?(chatId: number, fingerprint: string): Promise<boolean>;
+  /** Снимает резерв после подтверждённого временного отказа Telegram. */
+  releaseNotification?(chatId: number, fingerprint: string): Promise<void>;
 }
 
 /* ----------------------------- в памяти ----------------------------- */
@@ -75,6 +77,10 @@ class MemoryStore implements SubscriptionStore {
     if (this.delivered.has(key)) return false;
     this.delivered.add(key);
     return true;
+  }
+
+  async releaseNotification(chatId: number, fingerprint: string): Promise<void> {
+    this.delivered.delete(`${chatId}|${fingerprint}`);
   }
 }
 
@@ -193,6 +199,11 @@ class PostgresStore implements SubscriptionStore {
       [chatId, fingerprint],
     );
     return result.rowCount === 1;
+  }
+
+  async releaseNotification(chatId: number, fingerprint: string): Promise<void> {
+    await this.ensureReady();
+    await this.pool.query('DELETE FROM grade_notifications WHERE chat_id = $1 AND fingerprint = $2', [chatId, fingerprint]);
   }
 }
 

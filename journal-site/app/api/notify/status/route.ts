@@ -1,5 +1,6 @@
 import { NextResponse } from 'next/server';
 
+import { lastGradeWatchRun } from '@/lib/grade-watch';
 import { getJournalGroups } from '@/lib/journal';
 import { getSubscriptionStore } from '@/lib/subscriptions';
 
@@ -29,6 +30,7 @@ export async function GET() {
       }
     }
 
+    const lastCheck = lastGradeWatchRun();
     return NextResponse.json({
       ok: true,
       storage: configured ? 'база' : 'память',
@@ -40,6 +42,12 @@ export async function GET() {
       // Сколько групп уже под наблюдением. Пока группа не попала в снимок,
       // уведомления по ней не приходят — это нормально в первые минуты.
       watchedGroups: watched,
+      lastGradeCheck: lastCheck ? {
+        at: new Date(lastCheck.at).toISOString(),
+        groups: lastCheck.results.length,
+        sent: lastCheck.results.reduce((sum, item) => sum + item.messages, 0),
+        pending: lastCheck.results.reduce((sum, item) => sum + (item.pending ?? 0), 0),
+      } : null,
       next_step:
         watched < groups.length
           ? 'Часть групп ещё не в снимке — подожди очередное обновление журнала (до 5 минут).'

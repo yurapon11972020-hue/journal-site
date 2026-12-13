@@ -1,6 +1,7 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import {
+  getScheduleData,
   matchTeacherRoom,
   parseSchedulePayload,
   parseTeacherRoomLinks,
@@ -8,6 +9,36 @@ import {
 } from '@/lib/lecture-sources';
 
 describe('отдельные источники расписания и комнат', () => {
+  it('один раз повторяет загрузку без копии и затем пользуется свежей копией при следующем сбое', async () => {
+    const payload = {
+      groups: ['ПД-24/1'],
+      items: [{ date: '20.10.2026', time: '08:30-10:00', group: 'ПД-24/1', subject: 'История (Лек)' }],
+    };
+    const fetch = vi.fn()
+      .mockResolvedValueOnce(new Response(null, { status: 503 }))
+      .mockResolvedValueOnce(Response.json(payload, { headers: { etag: 'r1' } }))
+      .mockResolvedValueOnce(new Response(null, { status: 503 }));
+    vi.stubGlobal('fetch', fetch);
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const errorLog = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    try {
+      const current = await Promise.all([getScheduleData(), getScheduleData()]);
+      expect(current[0]).toBe(current[1]);
+      expect(current[0].groups).toEqual(payload.groups);
+      expect(fetch).toHaveBeenCalledTimes(2);
+
+      vi.setSystemTime(Date.now() + 61_000);
+      expect(await getScheduleData()).toBe(current[0]);
+      expect(await getScheduleData()).toBe(current[0]);
+      expect(fetch).toHaveBeenCalledTimes(3);
+      expect(fetch.mock.calls[2][1].headers['If-None-Match']).toBe('r1');
+    } finally {
+      Reflect.deleteProperty(globalThis, Symbol.for('journal.lectureSchedule'));
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+      errorLog.mockRestore();
+    }
+  });
   it('читает видеопару и очную лекцию вместе с местом занятия', () => {
     const data = parseSchedulePayload({
       groups: ['ИСиП-24/1(Р)', 'ПД-24/1'],

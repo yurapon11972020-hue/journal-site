@@ -4,6 +4,7 @@ const TEACHER_ROOMS_URL = 'https://skp-surgut.ru/wp-json/wp/v2/pages/13420?_fiel
 export const TEACHER_ROOMS_DIRECTORY_URL = 'https://skp-surgut.ru/%d0%ba%d0%be%d0%bc%d0%bd%d0%b0%d1%82%d1%8b-%d0%b4%d0%bb%d1%8f-%d0%b2%d0%b8%d0%b4%d0%b5%d0%be-%d0%bb%d0%b5%d0%ba%d1%86%d0%b8%d0%b9/';
 const SCHEDULE_CACHE_MS = 60_000;
 const SCHEDULE_STALE_MAX_MS = 2 * 60 * 60 * 1000;
+const SCHEDULE_RETRY_COOLDOWN_MS = 20_000;
 const TEACHER_ROOMS_CACHE_MS = 6 * 60 * 60 * 1000;
 
 export interface ScheduleLesson {
@@ -35,8 +36,20 @@ interface RoomsCache {
   fetchedAt: number;
 }
 
-let scheduleCache: ScheduleCache | null = null;
-let scheduleRequest: Promise<ScheduleData> | null = null;
+interface ScheduleRuntime {
+  cache: ScheduleCache | null;
+  request: Promise<ScheduleData> | null;
+  retryAt: number;
+}
+
+/** Таймер и обработчики Next.js могут жить в разных бандлах одного процесса. */
+function scheduleRuntime(): ScheduleRuntime {
+  const globals = globalThis as typeof globalThis & { [key: symbol]: ScheduleRuntime | undefined };
+  const key = Symbol.for('journal.lectureSchedule');
+  globals[key] ??= { cache: null, request: null, retryAt: 0 };
+  return globals[key];
+}
+
 let roomsCache: RoomsCache | null = null;
 let roomsRequest: Promise<Map<string, string>> | null = null;
 
@@ -97,43 +110,49 @@ export function parseSchedulePayload(payload: unknown): ScheduleData {
   return { groups, items };
 }
 
-async function fetchScheduleData(): Promise<ScheduleData> {
+async function fetchScheduleData(state: ScheduleRuntime): Promise<ScheduleData> {
   const headers: Record<string, string> = { Accept: 'application/json' };
-  if (scheduleCache?.etag) headers['If-None-Match'] = scheduleCache.etag;
+  if (state.cache?.etag) headers['If-None-Match'] = state.cache.etag;
 
   const response = await fetch(SCHEDULE_URL, {
     headers,
     cache: 'no-store',
-    signal: AbortSignal.timeout(15_000),
+    signal: AbortSignal.timeout(8_000),
   });
-  if (response.status === 304 && scheduleCache) {
-    scheduleCache.fetchedAt = Date.now();
-    return scheduleCache.data;
+  if (response.status === 304 && state.cache) {
+    state.cache.fetchedAt = Date.now();
+    return state.cache.data;
   }
   if (!response.ok) {
     throw new Error(`Не удалось получить расписание: ${response.status} ${response.statusText}`);
   }
 
   const data = parseSchedulePayload(await response.json());
-  scheduleCache = { data, etag: response.headers.get('etag'), fetchedAt: Date.now() };
+  state.cache = { data, etag: response.headers.get('etag'), fetchedAt: Date.now() };
   return data;
 }
 
 /** Расписание обновляется независимо от журнала, не чаще одного запроса в минуту. */
 export function getScheduleData(): Promise<ScheduleData> {
-  if (scheduleCache && Date.now() - scheduleCache.fetchedAt < SCHEDULE_CACHE_MS) {
-    return Promise.resolve(scheduleCache.data);
+  const state = scheduleRuntime();
+  const now = Date.now();
+  if (state.cache && (now - state.cache.fetchedAt < SCHEDULE_CACHE_MS ||
+    (now < state.retryAt && now - state.cache.fetchedAt < SCHEDULE_STALE_MAX_MS))) {
+    return Promise.resolve(state.cache.data);
   }
-  if (!scheduleRequest) {
-    scheduleRequest = fetchScheduleData().catch((error: unknown) => {
-      if (scheduleCache && Date.now() - scheduleCache.fetchedAt < SCHEDULE_STALE_MAX_MS) {
+  if (!state.request) {
+    state.request = fetchScheduleData(state).catch((error: unknown) => {
+      state.retryAt = Date.now() + SCHEDULE_RETRY_COOLDOWN_MS;
+      if (state.cache && Date.now() - state.cache.fetchedAt < SCHEDULE_STALE_MAX_MS) {
         console.error('[лекции] Расписание временно недоступно, используем последнюю копию:', error);
-        return scheduleCache.data;
+        return state.cache.data;
       }
-      throw error;
-    }).finally(() => { scheduleRequest = null; });
+      // После старта процесса копии может ещё не быть. Один повтор даёт
+      // пережить короткий сбой источника в пределах минутной проверки.
+      return fetchScheduleData(state);
+    }).finally(() => { state.request = null; });
   }
-  return scheduleRequest;
+  return state.request;
 }
 
 function decodeHtmlText(value: string): string {

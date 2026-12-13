@@ -15,7 +15,7 @@ const mocks = vi.hoisted(() => ({
 
 vi.mock('@/lib/telegram', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/lib/telegram')>()),
-  sendMessage: mocks.send,
+  sendNotificationText: mocks.send,
   sendWidget: mocks.widget,
 }));
 
@@ -49,6 +49,9 @@ class Store implements SubscriptionStore {
     if (this.delivered.has(key)) return false;
     this.delivered.add(key);
     return true;
+  }
+  async releaseNotification(chatId: number, fingerprint: string) {
+    this.delivered.delete(`${chatId}|${fingerprint}`);
   }
 }
 
@@ -89,7 +92,7 @@ beforeEach(() => {
   store = new Store([subscription]);
   store.snapshots.set('g1', buildSnapshot(journal(before)));
   setSubscriptionStoreForTests(store);
-  mocks.send.mockReset().mockResolvedValue(undefined);
+  mocks.send.mockReset().mockResolvedValue('sent');
   mocks.widget.mockReset().mockResolvedValue('sent');
 });
 
@@ -102,6 +105,18 @@ afterEach(() => {
 const deliveries = () => mocks.widget.mock.calls.length + mocks.send.mock.calls.length;
 
 describe('уведомления не повторяются', () => {
+  it('повторяет временный отказ только для чата, которому сообщение не доставлено', async () => {
+    store.subscriptions.push({ ...subscription, chatId: 43 });
+    mocks.widget.mockResolvedValue('failed');
+    mocks.send.mockResolvedValueOnce('sent').mockResolvedValueOnce('retry');
+    const data = journal(withNewFive);
+
+    expect(await watchGroup('g1', 'ИСиП-25/9', data)).toMatchObject({ messages: 1, failed: 1, pending: 1 });
+    expect(await watchGroup('g1', 'ИСиП-25/9', data)).toMatchObject({ messages: 1, duplicates: 1, pending: 0 });
+    expect(mocks.send.mock.calls.map(([chatId]) => chatId)).toEqual([42, 43, 43]);
+    expect((await watchGroup('g1', 'ИСиП-25/9', data)).messages).toBe(0);
+  });
+
   it('если Яндекс отдал старую копию, а потом снова новую, оценку не присылают второй раз', async () => {
     expect((await watchGroup('g1', 'ИСиП-25/9', journal(withNewFive))).messages).toBe(1);
     // Старая копия: пятёрки «нет» — об этом не пишем.
@@ -177,10 +192,12 @@ describe('уведомления не повторяются', () => {
     expect(store.snapshots.get('g1')?.__roster__).toBeTruthy();
   });
 
-  it('без ответа Telegram на карточку текст вдогонку не отправляется', async () => {
+  it('не считает тайм-аут доставкой и не отправляет возможный дубль', async () => {
     mocks.widget.mockResolvedValue('unknown');
-
-    expect((await watchGroup('g1', 'ИСиП-25/9', journal(withNewFive))).messages).toBe(1);
+    const data = journal(withNewFive);
+    expect(await watchGroup('g1', 'ИСиП-25/9', data)).toMatchObject({ messages: 0, uncertain: 1 });
+    expect((await watchGroup('g1', 'ИСиП-25/9', data)).messages).toBe(0);
+    expect(mocks.widget).toHaveBeenCalledTimes(1);
     expect(mocks.send).not.toHaveBeenCalled();
   });
 

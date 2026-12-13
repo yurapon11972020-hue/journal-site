@@ -4,7 +4,7 @@ import { getJournalDataByPath, getJournalGroups } from '@/lib/journal';
 import { describeChange, type JournalChange } from '@/lib/notify-messages';
 import { PUBLIC_JOURNAL_REPLACEMENTS } from '@/lib/public-journal-replacements';
 import { getSubscriptionStore, type MarksSnapshot, type Subscription, type SubscriptionStore } from '@/lib/subscriptions';
-import { sendMessage, sendWidget } from '@/lib/telegram';
+import { sendNotificationText, sendWidget, type NotificationDelivery } from '@/lib/telegram';
 import type { JournalData } from '@/lib/types';
 import { widgetsEnabledFor } from '@/lib/widget-settings';
 import { gradeAlertWidget } from '@/lib/widgets/grade-alert';
@@ -173,6 +173,12 @@ export interface WatchResult {
   baseline: boolean;
   changes: number;
   messages: number;
+  /** Telegram явно отказал в отправке. */
+  failed?: number;
+  /** Telegram не подтвердил доставку. Повторять нельзя из-за риска дубля. */
+  uncertain?: number;
+  /** Сколько отметок будут проверены повторно на следующем проходе. */
+  pending?: number;
   /** Сколько сообщений не отправили, потому что этот чат уже получал то же самое. */
   duplicates?: number;
   /** Сколько отметок только «переехали» в соседний столбец (поправили дату занятия). */
@@ -237,7 +243,7 @@ export function looksRestructured(previous: MarksSnapshot, changes: JournalChang
   return disturbed >= RESTRUCTURE_MIN_CHANGES && disturbed >= existing * RESTRUCTURE_SHARE;
 }
 
-/** Помечает событие отправленным; false — этот чат его уже получал. Ошибка базы не глушит уведомление. */
+/** Резервирует отправку; false — такая отправка уже была. Ошибка базы не глушит уведомление. */
 async function firstDelivery(store: SubscriptionStore, chatId: number, fingerprint: string): Promise<boolean> {
   if (!store.claimNotification) return true;
   try {
@@ -292,13 +298,14 @@ export async function watchGroup(groupId: string, groupName: string, data: Journ
   const subscriptions = replacement
     ? subscriptionsForCurrentRoster(savedSubscriptions, data)
     : savedSubscriptions;
+  let attempts = 0;
   let sent = 0;
+  let failed = 0;
+  let uncertain = 0;
   let duplicates = 0;
+  const pending = new Set<string>();
 
   for (const change of changes) {
-    if (sent >= MAX_MESSAGES_PER_RUN) {
-      break;
-    }
     if (moved.has(change)) {
       continue;
     }
@@ -308,44 +315,67 @@ export async function watchGroup(groupId: string, groupName: string, data: Journ
       continue;
     }
     const fingerprint = notificationFingerprint(groupId, change);
+    const key = snapshotKey(change.studentId, change.subject, change.columnLabel);
     // Карточка одна на изменение: собирается при первом подписчике, которому она нужна.
     let widget: WidgetMessage | null | undefined;
 
     for (const subscription of subscriptions) {
-      if (sent >= MAX_MESSAGES_PER_RUN) {
-        break;
-      }
       if (!matchesSubscription(subscription, change)) {
         continue;
+      }
+      if (attempts >= MAX_MESSAGES_PER_RUN) {
+        pending.add(key);
+        break;
       }
       if (!(await firstDelivery(store, subscription.chatId, fingerprint))) {
         duplicates += 1;
         continue;
       }
 
+      attempts += 1;
+      let delivery: NotificationDelivery = 'retry';
       try {
-        let delivered = false;
+        let cardDelivery: Awaited<ReturnType<typeof sendWidget>> = 'failed';
         if (await widgetsEnabledFor(subscription.chatId)) {
           if (widget === undefined) widget = gradeAlertWidget(change, data);
-          // «Нет ответа» считаем доставкой: карточка могла дойти, и текст стал бы повтором.
-          delivered = widget !== null && (await sendWidget(subscription.chatId, widget)) !== 'failed';
+          if (widget) cardDelivery = await sendWidget(subscription.chatId, widget);
         }
-        if (!delivered) {
-          await sendMessage(subscription.chatId, text);
-        }
-        sent += 1;
+        delivery = cardDelivery === 'failed' ? await sendNotificationText(subscription.chatId, text) : cardDelivery;
       } catch (error) {
-        // Чат мог быть удалён или бот заблокирован — это не повод ронять проход.
         const message = error instanceof Error ? error.message : String(error);
-        console.error(`[уведомления] Не отправилось в чат ${subscription.chatId}: ${message}`);
+        console.error(`[уведомления] Не удалось подготовить сообщение: ${message}`);
+      }
+
+      if (delivery === 'sent') {
+        sent += 1;
+      } else if (delivery === 'unknown') {
+        uncertain += 1;
+      } else {
+        failed += 1;
+        if (delivery === 'retry' && (store.releaseNotification || !store.claimNotification)) {
+          try {
+            await store.releaseNotification?.(subscription.chatId, fingerprint);
+            pending.add(key);
+          } catch (error) {
+            console.error('[уведомления] Не удалось снять резерв отправки:', error);
+          }
+        }
       }
     }
   }
 
-  // Снимок обновляем в любом случае: иначе то же изменение придёт повторно.
+  // Оставляем старое значение только для отложенных отметок. Получившие
+  // уведомление чаты при следующей проверке отсеются по отпечатку.
+  for (const key of pending) {
+    if (previous[key] === undefined) delete current[key];
+    else current[key] = previous[key];
+  }
   await store.writeSnapshot(groupId, current);
 
-  return { groupId, groupName, baseline: false, changes: changes.length, messages: sent, duplicates, moved: moved.size };
+  return {
+    groupId, groupName, baseline: false, changes: changes.length, messages: sent,
+    failed, uncertain, pending: pending.size, duplicates, moved: moved.size,
+  };
 }
 
 interface GradeWatchRuntime {

@@ -8,7 +8,7 @@ import {
   type ScheduleLesson,
 } from '@/lib/lecture-sources';
 import { getLectureStore, type LectureMode } from '@/lib/lecture-subscriptions';
-import { escapeHtml, sendMessageChecked, sendWidget } from '@/lib/telegram';
+import { escapeHtml, sendNotificationText, sendWidget, type NotificationDelivery } from '@/lib/telegram';
 import { widgetsEnabledFor } from '@/lib/widget-settings';
 import { lectureWidget } from '@/lib/widgets/lecture';
 
@@ -26,6 +26,7 @@ export interface LectureReminderRunResult {
   due: number;
   sent: number;
   failed: number;
+  uncertain?: number;
 }
 
 declare global {
@@ -146,7 +147,7 @@ export function lectureReminderLinks(item: DueLecture, rooms: Map<string, string
 }
 
 /** Анимированная карточка с обратным отсчётом, если она включена в этом чате; иначе текст. */
-async function sendLectureReminder(chatId: number, item: DueLecture, now: Date, rooms: Map<string, string>): Promise<boolean> {
+async function sendLectureReminder(chatId: number, item: DueLecture, now: Date, rooms: Map<string, string>): Promise<NotificationDelivery> {
   if (await widgetsEnabledFor(chatId)) {
     const widget = lectureWidget({
       video: item.mode === 'video',
@@ -159,10 +160,12 @@ async function sendLectureReminder(chatId: number, item: DueLecture, now: Date, 
       room: [item.lesson.room_label, item.lesson.room].filter(Boolean).join(' '),
       links: lectureReminderLinks(item, rooms),
     });
-    // «Нет ответа» считаем доставкой: иначе текст пришёл бы вторым напоминанием.
-    if (widget && (await sendWidget(chatId, widget)) !== 'failed') return true;
+    if (widget) {
+      const delivery = await sendWidget(chatId, widget);
+      if (delivery !== 'failed') return delivery;
+    }
   }
-  return sendMessageChecked(chatId, lectureReminderText(item, now, rooms));
+  return sendNotificationText(chatId, lectureReminderText(item, now, rooms));
 }
 
 async function executeLectureReminders(now: Date, currentTime: () => Date): Promise<LectureReminderRunResult> {
@@ -190,16 +193,21 @@ async function executeLectureReminders(now: Date, currentTime: () => Date): Prom
       const sendAt = currentTime();
       if (item.startsAt.getTime() <= sendAt.getTime()) break;
       if (!(await store.claim(key, chatId))) continue;
-      let accepted = false;
+      let delivery: NotificationDelivery = 'retry';
       try {
-        accepted = await sendLectureReminder(chatId, item, sendAt, rooms);
+        delivery = await sendLectureReminder(chatId, item, sendAt, rooms);
       } catch (error) {
         console.error(`[лекции] Не удалось отправить напоминание в чат ${chatId}:`, error);
       }
 
-      if (!accepted) {
+      if (delivery === 'unknown') {
+        // Telegram мог принять сообщение: сохраняем резерв и не создаём дубль.
+        result.uncertain = (result.uncertain ?? 0) + 1;
+        continue;
+      }
+      if (delivery !== 'sent') {
         result.failed += 1;
-        await store.release(key, chatId).catch(() => undefined);
+        if (delivery === 'retry') await store.release(key, chatId).catch(() => undefined);
         continue;
       }
 

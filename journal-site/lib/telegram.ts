@@ -1,9 +1,4 @@
 const TELEGRAM_API = 'https://api.telegram.org';
-/**
- * Бета-сервер Bot API Telegram. Через него сам Telegram отправляет виджеты
- * (sendWidget), пока Bot API 10.4 не вышел на основном сервере.
- */
-const TELEGRAM_BETA_API = 'https://api.telegram.org/beta';
 
 export interface InlineButton {
   text: string;
@@ -35,11 +30,10 @@ async function tgCall<T>(
   method: string,
   payload: Record<string, unknown>,
   timeoutMs?: number,
-  base = TELEGRAM_API,
 ): Promise<TelegramCall<T>> {
   const token = getBotToken();
   try {
-    const response = await fetch(`${base}/bot${token}/${method}`, {
+    const response = await fetch(`${TELEGRAM_API}/bot${token}/${method}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
@@ -47,12 +41,14 @@ async function tgCall<T>(
       signal: timeoutMs ? AbortSignal.timeout(timeoutMs) : undefined,
     });
 
-    const data = (await response.json().catch(() => null)) as { ok?: boolean; result?: T; description?: string } | null;
+    const data = (await response.json().catch(() => null)) as {
+      ok?: boolean; result?: T; description?: string; error_code?: number;
+    } | null;
 
     if (!data?.ok) {
       const description = data?.description || `HTTP ${response.status}`;
       console.error(`[telegram] ${method} failed:`, description);
-      return { result: null, status: response.status, description };
+      return { result: null, status: data?.error_code ?? response.status, description };
     }
 
     return { result: data.result ?? null, status: response.status, description: '' };
@@ -72,28 +68,21 @@ export interface WidgetPayload {
   caption?: string;
 }
 
-type WidgetServer = 'main' | 'beta';
-
-const WIDGET_SERVERS: Record<WidgetServer, string> = { main: TELEGRAM_API, beta: TELEGRAM_BETA_API };
-
-/** Ответы «метода нет» и «бота не пустили»: этот сервер виджеты пока не отправит. */
-const SERVER_REFUSALS = new Set([401, 403, 404]);
-
-/** Пока ни один сервер не принимает виджеты, не дёргаем их на каждое сообщение. */
+/** Не повторяем запрос на каждое сообщение, если Telegram временно не принимает карточки. */
 const WIDGET_API_PAUSE_MS = 15 * 60 * 1000;
+const WIDGET_NOT_ALLOWED = 'INPUT_MEDIA_WIDGET_NOT_ALLOWED';
 
 interface WidgetApiState {
   pausedUntil: number;
-  /** Сервер, который последним принял виджет: с него и начинаем. */
-  server: WidgetServer;
-  lastAttempt: { at: number; ok: boolean; server: WidgetServer; description: string } | null;
+  chatPauses: Map<number, number>;
+  lastAttempt: { at: number; ok: boolean; chatId: number; description: string } | null;
 }
 
 /** Общее на процесс: уведомления и бот могут жить в разных сборках Next.js. */
 function widgetApi(): WidgetApiState {
   const store = globalThis as typeof globalThis & { [key: symbol]: WidgetApiState | undefined };
   const key = Symbol.for('journal.telegram.widgetApi');
-  store[key] ??= { pausedUntil: 0, server: 'main', lastAttempt: null };
+  store[key] ??= { pausedUntil: 0, chatPauses: new Map(), lastAttempt: null };
   return store[key];
 }
 
@@ -104,18 +93,19 @@ function widgetApi(): WidgetApiState {
  */
 export type WidgetDelivery = 'sent' | 'failed' | 'unknown';
 
-/**
- * Отправляет виджет (метод sendWidget из Bot API 10.4). Если основной сервер
- * метода не знает, пробует бета-сервер Telegram.
- */
+/** Telegram поддерживает HTML-виджеты в личных чатах с ботом. */
 export async function sendWidget(
   chatId: number,
   widget: WidgetPayload,
   buttons?: InlineButton[][],
   options: { ignorePause?: boolean } = {},
 ): Promise<WidgetDelivery> {
+  if (chatId <= 0) return 'failed';
   const state = widgetApi();
-  if (!options.ignorePause && Date.now() < state.pausedUntil) return 'failed';
+  const now = Date.now();
+  const chatPause = state.chatPauses.get(chatId) ?? 0;
+  if (!options.ignorePause && now < Math.max(state.pausedUntil, chatPause)) return 'failed';
+  if (chatPause <= now) state.chatPauses.delete(chatId);
 
   const payload = {
     chat_id: chatId,
@@ -124,29 +114,27 @@ export async function sendWidget(
     parse_mode: widget.caption ? 'HTML' : undefined,
     reply_markup: buttons ? { inline_keyboard: buttons } : undefined,
   };
-  const order: WidgetServer[] = state.server === 'beta' ? ['beta', 'main'] : ['main', 'beta'];
-
-  for (const server of order) {
-    const { result, status, description } = await tgCall<{ message_id?: number }>(
-      'sendWidget', payload, 8_000, WIDGET_SERVERS[server],
-    );
-    state.lastAttempt = { at: Date.now(), ok: result !== null, server, description };
-    if (result !== null) {
-      state.server = server;
-      state.pausedUntil = 0;
-      return 'sent';
-    }
-    if (status === 0) {
-      // Ответа нет, а сообщение могло уйти. Повторять нельзя; следующие
-      // сообщения 15 минут идут текстом, чтобы не ждать медленный сервер.
-      state.pausedUntil = Date.now() + WIDGET_API_PAUSE_MS;
-      return 'unknown';
-    }
-    // Ошибка про само сообщение (размер, права в группе) другой сервер не исправит.
-    if (!SERVER_REFUSALS.has(status)) return 'failed';
+  const { result, status, description } = await tgCall<{ message_id?: number }>('sendWidget', payload, 8_000);
+  state.lastAttempt = { at: Date.now(), ok: result !== null, chatId, description };
+  if (result !== null) {
+    state.pausedUntil = 0;
+    state.chatPauses.delete(chatId);
+    return 'sent';
   }
-
-  state.pausedUntil = Date.now() + WIDGET_API_PAUSE_MS;
+  const until = Date.now() + WIDGET_API_PAUSE_MS;
+  if (status === 0 || (status >= 200 && status < 300)) {
+    // Без подтверждения не отправляем текст вдогонку: карточка могла дойти.
+    state.pausedUntil = until;
+    return 'unknown';
+  }
+  if (description.includes(WIDGET_NOT_ALLOWED)) {
+    for (const [id, pausedUntil] of state.chatPauses) {
+      if (pausedUntil <= now) state.chatPauses.delete(id);
+    }
+    state.chatPauses.set(chatId, until);
+  } else if (status === 401 || status === 404 || status === 429 || status >= 500) {
+    state.pausedUntil = until;
+  }
   return 'failed';
 }
 
@@ -158,19 +146,23 @@ export function widgetDeliveryNote(now = Date.now()): string {
 
   const time = new Date(attempt.at).toLocaleTimeString('ru-RU', { timeZone: 'Asia/Yekaterinburg', hour: '2-digit', minute: '2-digit' });
   if (attempt.ok) {
-    return `Последняя карточка в ${time} отправлена через ${attempt.server === 'beta' ? 'бета-сервер' : 'основной сервер'} Telegram.`;
+    return `Последнюю карточку в ${time} принял Telegram.`;
   }
-  const pause = state.pausedUntil > now
-    ? ` Пока бот шлёт обычные сообщения и попробует снова через ${Math.ceil((state.pausedUntil - now) / 60_000)} мин.`
+  const pausedUntil = Math.max(state.pausedUntil, state.chatPauses.get(attempt.chatId) ?? 0);
+  if (attempt.description.includes(WIDGET_NOT_ALLOWED)) {
+    return `В ${time} Telegram запретил HTML-карточку в этом чате (${WIDGET_NOT_ALLOWED}). Здесь бот использует текст с кнопками. /widgets test повторит проверку.`;
+  }
+  const pause = pausedUntil > now
+    ? ` Пока бот шлёт обычные сообщения и попробует снова через ${Math.ceil((pausedUntil - now) / 60_000)} мин.`
     : '';
-  return `Последняя попытка в ${time} не удалась: Telegram ответил «${attempt.description}».${pause}`;
+  return `Последняя попытка в ${time} не удалась: Telegram ответил «${escapeHtml(attempt.description)}».${pause}`;
 }
 
 /** Только для тестов: забыть паузу, выбранный сервер и последнюю попытку. */
 export function resetWidgetApiPauseForTests(): void {
   const state = widgetApi();
   state.pausedUntil = 0;
-  state.server = 'main';
+  state.chatPauses.clear();
   state.lastAttempt = null;
 }
 
@@ -184,16 +176,25 @@ export async function sendMessage(chatId: number, text: string, buttons?: Inline
   });
 }
 
-/** Возвращает результат доставки: напоминание нельзя помечать отправленным после ошибки API. */
-export async function sendMessageChecked(chatId: number, text: string, buttons?: InlineButton[][]): Promise<boolean> {
-  const result = await tg('sendMessage', {
+export type NotificationDelivery = 'sent' | 'retry' | 'refused' | 'unknown';
+
+/** Доставку можно повторять после явного временного отказа Telegram. */
+export async function sendNotificationText(chatId: number, text: string, buttons?: InlineButton[][]): Promise<NotificationDelivery> {
+  const { result, status } = await tgCall('sendMessage', {
     chat_id: chatId,
     text,
     parse_mode: 'HTML',
     disable_web_page_preview: true,
     reply_markup: buttons ? { inline_keyboard: buttons } : undefined,
   }, 10_000);
-  return result !== null;
+  if (result !== null) return 'sent';
+  if (status === 0 || (status >= 200 && status < 300)) return 'unknown';
+  return status === 429 || status >= 500 ? 'retry' : 'refused';
+}
+
+/** Возвращает подтверждение Telegram для обычного сообщения. */
+export async function sendMessageChecked(chatId: number, text: string, buttons?: InlineButton[][]): Promise<boolean> {
+  return (await sendNotificationText(chatId, text, buttons)) === 'sent';
 }
 
 export async function editMessage(chatId: number, messageId: number, text: string, buttons?: InlineButton[][]): Promise<boolean> {
