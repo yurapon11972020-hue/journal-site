@@ -24,9 +24,10 @@ concurrency:
 jobs:
   wake-and-check:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 9
     steps:
       - name: Check lecture reminders every minute
+        timeout-minutes: 7
         env:
           API_URL: https://journal-site-yfev.onrender.com/api/lecture-reminders/run
           CHECK_MINUTES: ${{ inputs.check_minutes || 6 }}
@@ -38,16 +39,17 @@ jobs:
             exit 1
           fi
 
+          next_tick=$((SECONDS + 60))
           for ((minute = 1; minute <= CHECK_MINUTES; minute += 1)); do
             echo "Проверка ${minute}/${CHECK_MINUTES}"
-            if oidc_response=$(curl --fail-with-body --silent --show-error \
-              --max-time 20 --retry 1 --retry-delay 2 \
+            if oidc_response=$(timeout --kill-after=2s 12s curl --fail-with-body --silent --show-error \
+              --connect-timeout 5 --max-time 10 \
               -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
               --get --data-urlencode "audience=${API_URL}" \
               "${ACTIONS_ID_TOKEN_REQUEST_URL}"); then
               if id_token=$(jq -er '.value' <<< "${oidc_response}"); then
-                if ! curl --fail-with-body --silent --show-error \
-                  --max-time 45 --retry 1 --retry-delay 3 \
+                if ! timeout --kill-after=3s 44s curl --fail-with-body --silent --show-error \
+                  --connect-timeout 8 --max-time 38 \
                   -X POST -H "Authorization: Bearer ${id_token}" "${API_URL}"; then
                   echo "::warning::Проверка сайта не удалась; повторю через минуту"
                 fi
@@ -58,11 +60,14 @@ jobs:
               echo "::warning::Не удалось запросить OIDC-токен; повторю через минуту"
             fi
 
-            if ((minute < CHECK_MINUTES)); then sleep 60; fi
+            delay=$((next_tick - SECONDS))
+            if ((minute < CHECK_MINUTES && delay > 0)); then sleep "${delay}"; fi
+            next_tick=$((next_tick + 60))
           done
 
       - name: Start next heartbeat
         if: ${{ always() && !cancelled() }}
+        timeout-minutes: 1
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/lecture-reminders.yml/dispatches" -X POST -f ref=main
+        run: timeout --kill-after=3s 25s gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/lecture-reminders.yml/dispatches" -X POST -f ref=main
