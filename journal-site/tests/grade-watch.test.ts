@@ -147,26 +147,29 @@ describe('уведомления об оценках', () => {
     expect(sent).toHaveLength(0);
   });
 
-  it('после замены файла ИСиП(Р)-24/1 создаёт новый исходный снимок без старых уведомлений', async () => {
+  it.each([
+    ['ИСиП(Р)-24/1', REPLACED_ISIP_R_GROUP_ID],
+    ['ПД-25/1', 'AUdmADooLxxqFu79'],
+  ])('после замены файла %s создаёт новый исходный снимок без старых уведомлений', async (groupName, groupId) => {
     store.subscriptions = [
-      { chatId: 77, groupId: REPLACED_ISIP_R_GROUP_ID, studentId: 1, studentName: 'Иванов Иван', subjects: [] },
+      { chatId: 77, groupId, studentId: 1, studentName: 'Иванов Иван', subjects: [] },
     ];
-    store.snapshots.set(REPLACED_ISIP_R_GROUP_ID, { '[1,"Алгебра","3 сен"]': '2' });
+    store.snapshots.set(groupId, { '[1,"Алгебра","3 сен"]': '2' });
 
     const first = await watchGroup(
-      REPLACED_ISIP_R_GROUP_ID,
-      'ИСиП(Р)-24/1',
+      groupId,
+      groupName,
       journal([student(1, 'Иванов Иван', [grade('3 сен', '5')])]),
     );
 
     expect(first.baseline).toBe(true);
     expect(first.messages).toBe(0);
     expect(sent).toHaveLength(0);
-    expect(store.snapshots.get(REPLACED_ISIP_R_GROUP_ID)?.__journal_source_and_roster__).toBeTruthy();
+    expect(store.snapshots.get(groupId)?.__journal_source_and_roster__).toBeTruthy();
 
     const second = await watchGroup(
-      REPLACED_ISIP_R_GROUP_ID,
-      'ИСиП(Р)-24/1',
+      groupId,
+      groupName,
       journal([student(1, 'Иванов Иван', [grade('3 сен', '5'), grade('4 сен', '4')])]),
     );
 
