@@ -8,7 +8,7 @@ import {
   type ScheduleLesson,
 } from '@/lib/lecture-sources';
 import { getLectureStore, type LectureMode } from '@/lib/lecture-subscriptions';
-import { escapeHtml, sendCardAnimation, sendNotificationText, sendWidget, type NotificationDelivery } from '@/lib/telegram';
+import { escapeHtml, sendNotificationText, sendWidget, type NotificationDelivery } from '@/lib/telegram';
 import { widgetsEnabledFor } from '@/lib/widget-settings';
 import { lectureWidget } from '@/lib/widgets/lecture';
 
@@ -146,11 +146,9 @@ export function lectureReminderLinks(item: DueLecture, rooms: Map<string, string
   return links;
 }
 
-/** HTML-виджет с таймером, затем GIF с временем или сообщение с теми же данными. */
+/** Анимированная карточка с обратным отсчётом, если она включена в этом чате; иначе текст. */
 async function sendLectureReminder(chatId: number, item: DueLecture, now: Date, rooms: Map<string, string>): Promise<NotificationDelivery> {
-  const text = lectureReminderText(item, now, rooms);
   if (await widgetsEnabledFor(chatId)) {
-    const links = lectureReminderLinks(item, rooms);
     const widget = lectureWidget({
       video: item.mode === 'video',
       startsAt: item.startsAt,
@@ -160,17 +158,14 @@ async function sendLectureReminder(chatId: number, item: DueLecture, now: Date, 
       group: item.lesson.group,
       teachers: teacherNames(item.lesson),
       room: [item.lesson.room_label, item.lesson.room].filter(Boolean).join(' '),
-      links,
+      links: lectureReminderLinks(item, rooms),
     });
     if (widget) {
       const delivery = await sendWidget(chatId, widget);
       if (delivery !== 'failed') return delivery;
-      const buttons = links.map(({ label, url }) => [{ text: label, url }]);
-      const media = await sendCardAnimation(chatId, text, buttons.length ? buttons : undefined, widget.preview);
-      if (media !== 'failed') return media;
     }
   }
-  return sendNotificationText(chatId, text);
+  return sendNotificationText(chatId, lectureReminderText(item, now, rooms));
 }
 
 async function executeLectureReminders(now: Date, currentTime: () => Date): Promise<LectureReminderRunResult> {

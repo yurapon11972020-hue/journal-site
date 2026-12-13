@@ -15,7 +15,6 @@ import {
   escapeHtml,
   getWebhookSecret,
   safeCompare,
-  sendCardAnimation,
   sendMessage,
   sendMessageChecked,
   sendWidget,
@@ -94,7 +93,9 @@ interface TelegramUpdate {
       text?: string;
       /** Есть у сообщения-виджета (HTMLBubbles): его текст не отредактировать. */
       widget?: unknown;
+      /** Старые карточки могут оставаться в чате до следующего нажатия кнопки. */
       animation?: unknown;
+      document?: { file_name?: string };
     };
   };
 }
@@ -136,19 +137,10 @@ async function widgetCommandReply(chatId: number, argument?: string): Promise<st
     }
     if (delivery === 'unknown') return '⏳ Telegram не подтвердил доставку тестовой карточки.';
 
-    // Такой запрос отделяет ограничение sendWidget от размера, подписи и кода виджета.
     const simple = await sendWidget(chatId, { html: '<b>Проверка HTML-карточки</b>' }, undefined, { ignorePause: true });
-    console.info(`[карточки] Результат проверки простого HTML-виджета: ${simple}.`);
     if (simple === 'sent') return 'Telegram принял простой HTML-виджет. Ошибка возникает при отправке полной карточки.';
     if (simple === 'unknown') return '⏳ Telegram не подтвердил доставку простого HTML-виджета.';
-
-    const media = await sendCardAnimation(chatId, '<b>Тестовая карточка</b>\nРезервная анимация журнала.');
-    const mediaNote = {
-      sent: '✅ Telegram принял GIF. Тестовая карточка выше.',
-      failed: 'Telegram также отклонил GIF или сервер не смог его собрать.',
-      unknown: 'Telegram не подтвердил доставку GIF.',
-    }[media];
-    return `Простой HTML-виджет тоже отклонён. ${widgetDeliveryNote()}\n\n${mediaNote}`;
+    return `Простой HTML-виджет тоже отклонён. ${widgetDeliveryNote()}`;
   }
   if (argument === 'on' || argument === 'off') {
     try {
@@ -653,16 +645,17 @@ async function showScreen(
 ): Promise<void> {
   if (screen.widget) {
     const buttons = screen.widgetButtons ?? screen.buttons;
-    if (source?.media === 'widget' && screen.sameScreen && await editReplyMarkup(chatId, source.messageId, buttons)) return;
-
-    const native = await sendWidget(chatId, screen.widget, buttons);
-    const delivery = native === 'failed'
-      ? await sendCardAnimation(chatId, screen.text, screen.buttons, screen.widget.preview)
-      : native;
-    if (delivery !== 'failed') {
-      if (delivery === 'sent' && source) await deleteMessage(chatId, source.messageId);
+    // Переключатель под карточкой: меняются только галочки в кнопках, карточка остаётся.
+    if (source?.media === 'widget' && screen.sameScreen && await editReplyMarkup(chatId, source.messageId, buttons)) {
       return;
     }
+    const delivery = await sendWidget(chatId, screen.widget, buttons);
+    if (delivery === 'sent') {
+      if (source) await deleteMessage(chatId, source.messageId);
+      return;
+    }
+    // Ответа нет, но карточка могла прийти: старое меню оставляем, текст не дублируем.
+    if (delivery === 'unknown') return;
   }
 
   if (source && !source.media && await editMessage(chatId, source.messageId, screen.text, screen.buttons)) {
@@ -713,7 +706,8 @@ export async function POST(request: Request) {
 
       if (chatId && messageId) {
         const screen = await buildScreen(action, chatId);
-        const media = query.message?.widget !== undefined ? 'widget' : query.message?.animation ? 'animation' : null;
+        const oldCard = query.message?.animation || query.message?.document?.file_name === 'journal.gif';
+        const media = query.message?.widget !== undefined ? 'widget' : oldCard ? 'animation' : null;
         await showScreen(chatId, screen, { messageId, media });
       }
       await rememberChat;
