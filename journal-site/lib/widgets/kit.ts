@@ -1,4 +1,5 @@
 import { deflateSync } from 'node:zlib';
+import type { AnimationPreview } from './animation';
 
 /**
  * Общие куски HTML-виджетов Telegram (HTMLBubbles).
@@ -23,6 +24,7 @@ export interface WidgetMessage {
   html: string;
   /** Подпись: её видят старые клиенты, список чатов и поиск (HTML-разметка Telegram). */
   caption: string;
+  preview?: AnimationPreview;
 }
 
 export function widgetCompressedSize(html: string): number {

@@ -15,6 +15,7 @@ import {
   escapeHtml,
   getWebhookSecret,
   safeCompare,
+  sendCardAnimation,
   sendMessage,
   sendMessageChecked,
   sendWidget,
@@ -93,6 +94,7 @@ interface TelegramUpdate {
       text?: string;
       /** Есть у сообщения-виджета (HTMLBubbles): его текст не отредактировать. */
       widget?: unknown;
+      animation?: unknown;
     };
   };
 }
@@ -132,9 +134,21 @@ async function widgetCommandReply(chatId: number, argument?: string): Promise<st
     if (delivery === 'sent') {
       return '✅ Telegram принял тестовую карточку — она выше. Если вместо анимации написано, что сообщение не поддерживается, обнови Telegram на этом устройстве.';
     }
-    return delivery === 'unknown'
-      ? `⏳ Telegram не ответил вовремя — карточка могла прийти, а могла и нет. ${widgetDeliveryNote()}`
-      : `❌ Telegram не принял тестовую карточку. ${widgetDeliveryNote()}`;
+    if (delivery === 'unknown') return '⏳ Telegram не подтвердил доставку тестовой карточки.';
+
+    // Такой запрос отделяет ограничение sendWidget от размера, подписи и кода виджета.
+    const simple = await sendWidget(chatId, { html: '<b>Проверка HTML-карточки</b>' }, undefined, { ignorePause: true });
+    console.info(`[карточки] Результат проверки простого HTML-виджета: ${simple}.`);
+    if (simple === 'sent') return 'Telegram принял простой HTML-виджет. Ошибка возникает при отправке полной карточки.';
+    if (simple === 'unknown') return '⏳ Telegram не подтвердил доставку простого HTML-виджета.';
+
+    const media = await sendCardAnimation(chatId, '<b>Тестовая карточка</b>\nРезервная анимация журнала.');
+    const mediaNote = {
+      sent: '✅ Telegram принял GIF. Тестовая карточка выше.',
+      failed: 'Telegram также отклонил GIF или сервер не смог его собрать.',
+      unknown: 'Telegram не подтвердил доставку GIF.',
+    }[media];
+    return `Простой HTML-виджет тоже отклонён. ${widgetDeliveryNote()}\n\n${mediaNote}`;
   }
   if (argument === 'on' || argument === 'off') {
     try {
@@ -635,27 +649,26 @@ async function buildScreen(action: string, chatId: number): Promise<BotScreen> {
 async function showScreen(
   chatId: number,
   screen: BotScreen,
-  source?: { messageId: number; fromWidget: boolean },
+  source?: { messageId: number; media: 'widget' | 'animation' | null },
 ): Promise<void> {
   if (screen.widget) {
     const buttons = screen.widgetButtons ?? screen.buttons;
-    // Переключатель под карточкой: меняются только галочки в кнопках, карточка остаётся.
-    if (source?.fromWidget && screen.sameScreen && await editReplyMarkup(chatId, source.messageId, buttons)) {
+    if (source?.media === 'widget' && screen.sameScreen && await editReplyMarkup(chatId, source.messageId, buttons)) return;
+
+    const native = await sendWidget(chatId, screen.widget, buttons);
+    const delivery = native === 'failed'
+      ? await sendCardAnimation(chatId, screen.text, screen.buttons, screen.widget.preview)
+      : native;
+    if (delivery !== 'failed') {
+      if (delivery === 'sent' && source) await deleteMessage(chatId, source.messageId);
       return;
     }
-    const delivery = await sendWidget(chatId, screen.widget, buttons);
-    if (delivery === 'sent') {
-      if (source) await deleteMessage(chatId, source.messageId);
-      return;
-    }
-    // Ответа нет, но карточка могла прийти: старое меню оставляем, текст не дублируем.
-    if (delivery === 'unknown') return;
   }
 
-  if (source && !source.fromWidget && await editMessage(chatId, source.messageId, screen.text, screen.buttons)) {
+  if (source && !source.media && await editMessage(chatId, source.messageId, screen.text, screen.buttons)) {
     return;
   }
-  if (source?.fromWidget) {
+  if (source?.media) {
     // Убираем карточку только после подтверждения доставки нового экрана.
     if (await sendMessageChecked(chatId, screen.text, screen.buttons)) await deleteMessage(chatId, source.messageId);
   } else {
@@ -700,7 +713,8 @@ export async function POST(request: Request) {
 
       if (chatId && messageId) {
         const screen = await buildScreen(action, chatId);
-        await showScreen(chatId, screen, { messageId, fromWidget: query.message?.widget !== undefined });
+        const media = query.message?.widget !== undefined ? 'widget' : query.message?.animation ? 'animation' : null;
+        await showScreen(chatId, screen, { messageId, media });
       }
       await rememberChat;
     } else if (update.message) {

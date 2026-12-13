@@ -4,7 +4,7 @@ import { getJournalDataByPath, getJournalGroups } from '@/lib/journal';
 import { describeChange, type JournalChange } from '@/lib/notify-messages';
 import { PUBLIC_JOURNAL_REPLACEMENTS } from '@/lib/public-journal-replacements';
 import { getSubscriptionStore, type MarksSnapshot, type Subscription, type SubscriptionStore } from '@/lib/subscriptions';
-import { sendNotificationText, sendWidget, type NotificationDelivery } from '@/lib/telegram';
+import { sendCardAnimation, sendNotificationText, sendWidget, type NotificationDelivery } from '@/lib/telegram';
 import type { JournalData } from '@/lib/types';
 import { widgetsEnabledFor } from '@/lib/widget-settings';
 import { gradeAlertWidget } from '@/lib/widgets/grade-alert';
@@ -338,7 +338,12 @@ export async function watchGroup(groupId: string, groupName: string, data: Journ
         let cardDelivery: Awaited<ReturnType<typeof sendWidget>> = 'failed';
         if (await widgetsEnabledFor(subscription.chatId)) {
           if (widget === undefined) widget = gradeAlertWidget(change, data);
-          if (widget) cardDelivery = await sendWidget(subscription.chatId, widget);
+          if (widget) {
+            cardDelivery = await sendWidget(subscription.chatId, widget);
+            if (cardDelivery === 'failed') {
+              cardDelivery = await sendCardAnimation(subscription.chatId, text, undefined, widget.preview);
+            }
+          }
         }
         delivery = cardDelivery === 'failed' ? await sendNotificationText(subscription.chatId, text) : cardDelivery;
       } catch (error) {

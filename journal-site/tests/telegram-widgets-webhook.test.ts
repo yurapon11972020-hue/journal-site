@@ -13,6 +13,7 @@ const mocks = vi.hoisted(() => ({
   remove: vi.fn(),
   markup: vi.fn(),
   widget: vi.fn(),
+  animation: vi.fn(),
   groups: vi.fn(),
   data: vi.fn(),
 }));
@@ -31,6 +32,7 @@ vi.mock('@/lib/telegram', async (importOriginal) => ({
   deleteMessage: mocks.remove,
   editReplyMarkup: mocks.markup,
   sendWidget: mocks.widget,
+  sendCardAnimation: mocks.animation,
 }));
 
 const SECRET = 'very-long-webhook-secret-123';
@@ -77,6 +79,7 @@ beforeEach(() => {
   ]);
   mocks.data.mockResolvedValue(widgetJournal());
   mocks.widget.mockResolvedValue('sent');
+  mocks.animation.mockResolvedValue('failed');
   mocks.sendChecked.mockResolvedValue(true);
   mocks.edit.mockResolvedValue(true);
   mocks.remove.mockResolvedValue(true);
@@ -124,6 +127,30 @@ describe('бот с анимированными карточками', () => {
     expect(mocks.edit).toHaveBeenCalledTimes(1);
     expect(mocks.edit.mock.calls[0][2]).toContain('👤 <b>Абрамов Пётр Ильич</b>');
     expect(mocks.remove).not.toHaveBeenCalled();
+  });
+
+  it('показывает табель GIF-карточкой с кнопками после отказа HTML-виджета', async () => {
+    mocks.widget.mockResolvedValue('failed');
+    mocks.animation.mockResolvedValue('sent');
+
+    await click('c:0:1', { text: undefined, animation: { file_id: 'menu' } });
+
+    expect(mocks.animation).toHaveBeenCalledWith(42, expect.stringContaining('Абрамов Пётр Ильич'), expect.any(Array), undefined);
+    expect(buttonTexts(mocks.animation.mock.calls[0][2])).toContain('📝 Все оценки');
+    expect(mocks.remove).toHaveBeenCalledWith(42, 100);
+    expect(mocks.sendChecked).not.toHaveBeenCalled();
+  });
+
+  it('после тайм-аута GIF оставляет прежний экран и не повторяет сообщение текстом', async () => {
+    mocks.widget.mockResolvedValue('failed');
+    mocks.animation.mockResolvedValue('unknown');
+
+    await click('c:0:1', { text: undefined, animation: { file_id: 'menu' } });
+
+    expect(mocks.animation).toHaveBeenCalledTimes(1);
+    expect(mocks.remove).not.toHaveBeenCalled();
+    expect(mocks.sendChecked).not.toHaveBeenCalled();
+    expect(mocks.edit).not.toHaveBeenCalled();
   });
 
   it('каждый экран — карточка: новая заменяет ту, на кнопку которой нажали', async () => {
@@ -235,8 +262,11 @@ describe('бот с анимированными карточками', () => {
     expect(mocks.send.mock.lastCall?.[1]).toContain('✅ Telegram принял тестовую карточку');
 
     mocks.widget.mockResolvedValue('failed');
+    mocks.animation.mockResolvedValue('sent');
     await say('/widgets test');
-    expect(mocks.send.mock.lastCall?.[1]).toContain('❌ Telegram не принял тестовую карточку');
+    expect(mocks.widget.mock.lastCall?.[1]).toEqual({ html: '<b>Проверка HTML-карточки</b>' });
+    expect(mocks.send.mock.lastCall?.[1]).toContain('Простой HTML-виджет тоже отклонён.');
+    expect(mocks.send.mock.lastCall?.[1]).toContain('Telegram принял GIF.');
 
     await say('/widgets');
     expect(mocks.send.mock.lastCall?.[1]).toContain('Проверить сейчас: /widgets test');

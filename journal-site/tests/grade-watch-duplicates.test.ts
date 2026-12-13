@@ -17,6 +17,7 @@ vi.mock('@/lib/telegram', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/lib/telegram')>()),
   sendNotificationText: mocks.send,
   sendWidget: mocks.widget,
+  sendCardAnimation: vi.fn().mockResolvedValue('failed'),
 }));
 
 vi.mock('@/lib/journal', () => ({
