@@ -8,6 +8,8 @@ describe('classifyMarkValue', () => {
     expect(classifyMarkValue('4')).toMatchObject({ tone: 'good', isColored: true });
     expect(classifyMarkValue('3')).toMatchObject({ tone: 'ok', isColored: true });
     expect(classifyMarkValue('2')).toMatchObject({ tone: 'bad', isColored: true });
+    expect(classifyMarkValue('4+')).toMatchObject({ tone: 'good', displayText: '4+' });
+    expect(classifyMarkValue('5−')).toMatchObject({ tone: 'excellent', displayText: '5-' });
   });
 
   it('красит точные отметки о пропусках', () => {

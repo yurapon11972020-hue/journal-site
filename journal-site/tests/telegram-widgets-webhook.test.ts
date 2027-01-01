@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { POST as telegramWebhook } from '@/app/api/telegram/route';
+import { studentNameKey } from '@/lib/telegram-notify-views';
 import { setWidgetSettingsStoreForTests, type WidgetSettingsStore } from '@/lib/widget-settings';
 
 import { widgetJournal } from './helpers/widget-fixture';
@@ -136,8 +137,8 @@ describe('бот с анимированными карточками', () => {
       ['p:0', 'Предметы'],
       ['ps:0:0', 'Математика'],
       ['w:0', 'Уведомления'],
-      ['wp:0:1', 'Абрамов Пётр Ильич'],
-      ['ws:0:1', 'Выбери предметы'],
+      [`wp:0:1:${studentNameKey('Абрамов Пётр Ильич')}`, 'Абрамов Пётр Ильич'],
+      [`ws:0:1:${studentNameKey('Абрамов Пётр Ильич')}`, 'Выбери предметы'],
     ];
     for (const [action, caption] of screens) {
       mocks.widget.mockClear();
@@ -181,7 +182,7 @@ describe('бот с анимированными карточками', () => {
   });
 
   it('галочки предметов под карточкой меняются на месте, без новой карточки', async () => {
-    await click('wt:0:1:0', { text: undefined, widget: { is_copy: false } });
+    await click(`wt:0:1:0:${studentNameKey('Абрамов Пётр Ильич', 'Математика')}`, { text: undefined, widget: { is_copy: false } });
 
     expect(mocks.markup).toHaveBeenCalledTimes(1);
     const buttons = buttonTexts(mocks.markup.mock.calls[0][2]);
@@ -190,7 +191,7 @@ describe('бот с анимированными карточками', () => {
     expect(mocks.remove).not.toHaveBeenCalled();
 
     // Тот же переключатель на старом текстовом меню приводит карточку на его место.
-    await click('wt:0:1:0');
+    await click(`wt:0:1:0:${studentNameKey('Абрамов Пётр Ильич', 'Математика')}`);
     expect(mocks.widget).toHaveBeenCalledTimes(1);
     expect(mocks.remove).toHaveBeenCalledWith(42, 100);
   });

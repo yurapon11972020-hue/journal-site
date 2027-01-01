@@ -106,6 +106,7 @@ interface PublicGroupsCacheMeta {
 
 interface PublicJournalCacheRuntime {
   refreshPromises?: Map<string, Promise<CachedJournalVersion>>;
+  failedRefreshes?: Map<string, 'missing' | 'unavailable'>;
   groupsPromise?: Promise<PublicGroupSource[]>;
   interval?: NodeJS.Timeout;
 }
@@ -118,7 +119,14 @@ function getCacheRuntime(): PublicJournalCacheRuntime {
   globalThis.__journalPublicCacheRuntime ??= {};
   const runtime = globalThis.__journalPublicCacheRuntime;
   runtime.refreshPromises ??= new Map<string, Promise<CachedJournalVersion>>();
+  runtime.failedRefreshes ??= new Map();
   return runtime;
+}
+
+/** Последняя хорошая копия годится для просмотра. Для уведомлений нужна успешная загрузка. */
+export function canCheckJournalGrades(filePath: string): boolean {
+  const group = decodePublicGroupPath(filePath);
+  return !group || !getCacheRuntime().failedRefreshes?.has(getGroupCacheKey(group));
 }
 
 function getSourceMode(): JournalSource {
@@ -1135,7 +1143,14 @@ async function ensureFreshCachedPublicJournal(
   }
 
   const refreshPromise = downloadPublicJournalToCache(group)
+    .then((version) => {
+      runtime.failedRefreshes?.delete(runtimeKey);
+      return version;
+    })
     .catch((error) => {
+      const missing = !latest && /\b404\b/.test(error instanceof Error ? error.message : String(error));
+      runtime.failedRefreshes?.set(runtimeKey, missing ? 'missing' : 'unavailable');
+      if (missing) getMetaProblems().set(describePublicTarget(group), explainMetaFailure(error));
       // Не смогли скачать новую копию — отдаём прошлую, чтобы сайт и бот не падали.
       if (latest) {
         console.error('[journal-cache] Не удалось обновить журнал, отдаём прошлую копию:', error);
@@ -1234,7 +1249,7 @@ async function resolvePublicGroupForPath(filePath?: string): Promise<PublicGroup
 
   // Пустой путь или старый идентификатор одной группы — открываем первую группу списка.
   const groups = await resolvePublicGroups();
-  const first = groups[0];
+  const first = groups.find((group) => getCacheRuntime().failedRefreshes?.get(getGroupCacheKey(group)) !== 'missing');
 
   if (!first) {
     throw new Error('По указанным публичным ссылкам не найдено ни одного файла журнала.');
@@ -1274,7 +1289,10 @@ export async function listJournalFiles(): Promise<JournalGroupRef[]> {
 
   if (source === 'yandex-public-cache') {
     startPublicCacheRefreshLoop();
-    const groups = await resolvePublicGroups();
+    // Убираем пустую кнопку только после 404 при попытке скачать сам Excel.
+    // Фоновая проверка по-прежнему обходит все источники и возвращает восстановленные.
+    const failures = getCacheRuntime().failedRefreshes;
+    const groups = (await resolvePublicGroups()).filter((group) => failures?.get(getGroupCacheKey(group)) !== 'missing');
 
     if (!groups.length) {
       throw new Error('По указанным публичным ссылкам не найдено ни одного файла журнала.');

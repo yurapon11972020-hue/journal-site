@@ -13,6 +13,12 @@ export interface Subscription {
 
 /** Снимок журнала: «студент|предмет|занятие» → значение клетки. */
 export type MarksSnapshot = Record<string, string>;
+export const SNAPSHOT_REVISION = '__revision_v2__';
+type WatchSnapshot = MarksSnapshot | 'unchanged' | 'stale' | null;
+
+export function normalizedStudentName(name: string): string {
+  return name.normalize('NFC').trim().replace(/\s+/g, ' ').toLocaleLowerCase('ru').replace(/ё/g, 'е');
+}
 
 export interface SubscriptionStore {
   listByGroup(groupId: string): Promise<Subscription[]>;
@@ -20,12 +26,15 @@ export interface SubscriptionStore {
   save(subscription: Subscription): Promise<void>;
   remove(chatId: number, groupId: string, studentId: number): Promise<void>;
   readSnapshot(groupId: string): Promise<MarksSnapshot | null>;
+  readForWatch?(groupId: string, revision: string): Promise<WatchSnapshot>;
+  counts?(groupIds: string[]): Promise<{ subscriptions: number; watched: number }>;
   writeSnapshot(groupId: string, marks: MarksSnapshot): Promise<void>;
   /**
    * Резервирует отправку с этим отпечатком, чтобы параллельный проход не создал дубль.
    * true — можно отправлять; false — отправка уже зарезервирована.
    */
   claimNotification?(chatId: number, fingerprint: string): Promise<boolean>;
+  claimNotifications?(chatId: number, fingerprints: string[]): Promise<string[]>;
   /** Снимает резерв после подтверждённого временного отказа Telegram. */
   releaseNotification?(chatId: number, fingerprint: string): Promise<void>;
 }
@@ -39,6 +48,7 @@ export interface SubscriptionStore {
 class MemoryStore implements SubscriptionStore {
   private readonly subscriptions = new Map<string, Subscription>();
   private readonly snapshots = new Map<string, MarksSnapshot>();
+  private readonly checked = new Map<string, number>();
   private readonly delivered = new Set<string>();
 
   private static key(chatId: number, groupId: string, studentId: number): string {
@@ -70,6 +80,16 @@ class MemoryStore implements SubscriptionStore {
 
   async writeSnapshot(groupId: string, marks: MarksSnapshot): Promise<void> {
     this.snapshots.set(groupId, marks);
+    this.checked.set(groupId, Date.now());
+  }
+
+  async readForWatch(groupId: string, revision: string): Promise<WatchSnapshot> {
+    const snapshot = this.snapshots.get(groupId);
+    if (!snapshot) return null;
+    if (Date.now() - (this.checked.get(groupId) ?? 0) >= 86_400_000) return 'stale';
+    if (snapshot[SNAPSHOT_REVISION] !== revision) return snapshot;
+    this.checked.set(groupId, Date.now());
+    return 'unchanged';
   }
 
   async claimNotification(chatId: number, fingerprint: string): Promise<boolean> {
@@ -123,7 +143,10 @@ class PostgresStore implements SubscriptionStore {
 
   /** Таблицы создаются один раз при первом обращении. */
   private ensureReady(): Promise<void> {
-    this.ready ??= this.pool.query(CREATE_TABLES).then(() => undefined);
+    this.ready ??= this.pool.query(CREATE_TABLES).then(() => undefined).catch((error: unknown) => {
+      this.ready = null;
+      throw error;
+    });
     return this.ready;
   }
 
@@ -180,6 +203,46 @@ class PostgresStore implements SubscriptionStore {
     return (result.rows[0]?.marks as MarksSnapshot | undefined) ?? null;
   }
 
+  /** Передаём большой JSON только при изменениях. taken_at — время успешной
+   * сверки с точностью до часа, даже если в журнале неделями нет оценок. */
+  async readForWatch(groupId: string, revision: string): Promise<WatchSnapshot> {
+    await this.ensureReady();
+    const { rows } = await this.pool.query<{
+      state: 'stale' | 'unchanged' | 'changed'; touch: boolean; previous: MarksSnapshot | null;
+    }>(
+      `SELECT state, taken_at <= now() - interval '1 hour' AS touch,
+              CASE WHEN state = 'changed' THEN marks END AS previous
+       FROM (
+         SELECT marks, taken_at, CASE
+           WHEN taken_at <= now() - interval '24 hours' OR marks->>$3 IS NULL THEN 'stale'
+           WHEN marks->>$3 = $2 THEN 'unchanged'
+           ELSE 'changed' END AS state
+         FROM journal_snapshots WHERE group_id = $1
+       ) AS snapshot`,
+      [groupId, revision, SNAPSHOT_REVISION],
+    );
+    const row = rows[0];
+    if (!row) return null;
+    if (row.state === 'unchanged' && row.touch) {
+      await this.pool.query(
+        `UPDATE journal_snapshots SET taken_at = now()
+         WHERE group_id = $1 AND marks->>$3 = $2 AND taken_at <= now() - interval '1 hour'`,
+        [groupId, revision, SNAPSHOT_REVISION],
+      );
+    }
+    return row.state === 'changed' ? row.previous : row.state;
+  }
+
+  async counts(groupIds: string[]) {
+    await this.ensureReady();
+    const { rows } = await this.pool.query<{ subscriptions: number; watched: number }>(
+      `SELECT (SELECT count(*)::int FROM subscriptions WHERE group_id = ANY($1::text[])) AS subscriptions,
+              (SELECT count(*)::int FROM journal_snapshots WHERE group_id = ANY($1::text[])) AS watched`,
+      [groupIds],
+    );
+    return rows[0];
+  }
+
   async writeSnapshot(groupId: string, marks: MarksSnapshot): Promise<void> {
     await this.ensureReady();
     await this.pool.query(
@@ -192,13 +255,18 @@ class PostgresStore implements SubscriptionStore {
 
   /** Вставка атомарна: из двух одновременных проходов отправит только один. */
   async claimNotification(chatId: number, fingerprint: string): Promise<boolean> {
+    return (await this.claimNotifications(chatId, [fingerprint])).length === 1;
+  }
+
+  async claimNotifications(chatId: number, fingerprints: string[]): Promise<string[]> {
     await this.ensureReady();
-    const result = await this.pool.query(
-      `INSERT INTO grade_notifications (chat_id, fingerprint) VALUES ($1, $2)
-       ON CONFLICT (chat_id, fingerprint) DO NOTHING`,
-      [chatId, fingerprint],
+    const result = await this.pool.query<{ fingerprint: string }>(
+      `INSERT INTO grade_notifications (chat_id, fingerprint)
+       SELECT $1, key FROM unnest($2::text[]) AS key ORDER BY key
+       ON CONFLICT (chat_id, fingerprint) DO NOTHING RETURNING fingerprint`,
+      [chatId, fingerprints],
     );
-    return result.rowCount === 1;
+    return result.rows.map((row) => row.fingerprint);
   }
 
   async releaseNotification(chatId: number, fingerprint: string): Promise<void> {

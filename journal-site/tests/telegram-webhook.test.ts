@@ -143,6 +143,13 @@ describe('кнопки подписок после замены журнала �
     expect(subscriptions.find((item) => item.studentName === boris)?.studentId).toBe(-1);
   });
 
+  it('кнопка исчезнувшей группы не меняет подписку первой группы в списке', async () => {
+    installJournal([anna, boris]);
+    installStore([{ chatId: 42, groupId, studentId: 1, studentName: anna, subjects: [] }]);
+    await click(`wd:7:1:${studentNameKey(anna)}`);
+    expect(subscriptions).toHaveLength(1);
+  });
+
   it('устаревшей кнопкой предмета не переключает другой предмет', async () => {
     installJournal([anna, boris], ['Информатика', subject]);
     installStore([{ chatId: 42, groupId, studentId: 1, studentName: anna, subjects: [subject] }]);

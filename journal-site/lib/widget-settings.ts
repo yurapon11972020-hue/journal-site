@@ -46,7 +46,10 @@ class PostgresWidgetSettings implements WidgetSettingsStore {
   constructor(private readonly pool: Pool) {}
 
   private ensureReady(): Promise<void> {
-    this.ready ??= this.pool.query(CREATE_TABLE).then(() => undefined);
+    this.ready ??= this.pool.query(CREATE_TABLE).then(() => undefined).catch((error: unknown) => {
+      this.ready = null;
+      throw error;
+    });
     return this.ready;
   }
 

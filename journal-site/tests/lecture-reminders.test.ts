@@ -120,6 +120,15 @@ describe('напоминания о лекциях', () => {
     expect(mocks.send.mock.calls[1][1]).not.toContain('Подключение:');
   });
 
+  it('не дублирует одну пару с разным написанием времени', async () => {
+    store.subscriptions = [{ chatId: 42, groupName: 'ПД-24/1', video: true, lecture: true }];
+    mocks.schedule.mockResolvedValue({ groups: ['ПД-24/1'], items: [
+      lesson({ time: '8:30 – 10:00' }), lesson({ time: '08:30-10:00' }),
+    ] });
+    expect(await runLectureReminders(NOW)).toMatchObject({ due: 2, sent: 1 });
+    expect(mocks.send).toHaveBeenCalledTimes(1);
+  });
+
   it('после ошибки Telegram освобождает напоминание для повторной попытки', async () => {
     store.subscriptions = [{ chatId: 42, groupName: 'ПД-24/1', video: true, lecture: false }];
     mocks.schedule.mockResolvedValue({ groups: ['ПД-24/1'], items: [lesson()] });

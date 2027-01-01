@@ -89,8 +89,8 @@ const TONE_CLASS: Partial<Record<MarkTone, string>> = {
 };
 
 /** Отметки по предмету до изменившегося занятия включительно: последней в ряду стоит новая. */
-function recentMarks(grades: GradeEntry[], columnLabel: string): Array<[string, string]> {
-  const index = grades.findIndex((grade) => grade.label === columnLabel);
+function recentMarks(grades: GradeEntry[], columnLabel: string, occurrence = 1): Array<[string, string]> {
+  const index = grades.findIndex((grade) => grade.label === columnLabel && (grade.occurrence ?? 1) === occurrence);
   const upTo = index >= 0 ? grades.slice(0, index + 1) : grades;
   return upTo
     .filter((grade) => grade.value.trim())
@@ -109,7 +109,7 @@ export function gradeAlertWidget(change: JournalChange, data: JournalData | null
   const code = KIND_CODE[parts.kind] ?? 'p';
   const student = data?.students.find((item) => item.id === change.studentId);
   const subject = student?.subjects.find((item) => item.subjectName === change.subject);
-  const recent = recentMarks(subject?.grades ?? [], change.columnLabel);
+  const recent = recentMarks(subject?.grades ?? [], change.columnLabel, change.occurrence);
 
   const html = firstFitting(2, (level) => {
     const payload = {
@@ -119,7 +119,7 @@ export function gradeAlertWidget(change: JournalChange, data: JournalData | null
       i: parts.icon,
       p: truncate(parts.phrase, 60),
       s: truncate(change.subject, level ? 40 : 80),
-      d: truncate(change.columnLabel, 20),
+      d: truncate(change.columnLabel + (change.occurrence ? ` · №${change.occurrence}` : ''), 20),
       n: truncate(shortName(change.studentName), 40),
       a: round2(subject?.average ?? null),
       r: level ? [] : recent,

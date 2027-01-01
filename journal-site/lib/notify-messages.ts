@@ -10,6 +10,7 @@ export interface JournalChange {
   subject: string;
   /** Подпись занятия, как в журнале: «3 сен». */
   columnLabel: string;
+  occurrence?: number;
   before: string;
   after: string;
 }
@@ -138,7 +139,6 @@ const NOTIFIED_TONES: MarkTone[] = [
   'absence',
   'valid-absence',
   'electronic-absence',
-  'plain',
 ];
 
 /**
@@ -208,7 +208,9 @@ export function describeChangeParts(change: JournalChange): ChangeParts | null {
     return null;
   }
 
-  if (!NOTIFIED_TONES.includes(after.tone)) {
+  // Служебные записи Excel («н/о», «оп», «\\2» и т. п.) остаются в самом журнале.
+  const isCredit = after.tone === 'plain' && /^(?:зач|(?:не\s*)?зач[её]т)\.?$/iu.test(after.displayText);
+  if (!isCredit && !NOTIFIED_TONES.includes(after.tone)) {
     return null;
   }
 

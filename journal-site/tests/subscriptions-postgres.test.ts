@@ -1,6 +1,7 @@
+import { Pool } from 'pg';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
-import { getSubscriptionStore, setSubscriptionStoreForTests, type SubscriptionStore } from '@/lib/subscriptions';
+import { getSubscriptionStore, setSubscriptionStoreForTests, SNAPSHOT_REVISION, type SubscriptionStore } from '@/lib/subscriptions';
 
 /**
  * Проверка хранилища на настоящем Postgres.
@@ -67,6 +68,40 @@ runIf('хранилище подписок в Postgres', () => {
 
   it('снимок неизвестной группы читается как пусто', async () => {
     expect(await store.readSnapshot('нет-такой-группы')).toBeNull();
+  });
+
+  it('передаёт только изменившиеся снимки, после суток простоя требует тихой сверки', async () => {
+    const pool = new Pool({ connectionString: url });
+    const id = 'watch-snapshot-test';
+    const age = (hours: number) => pool.query(
+      "UPDATE journal_snapshots SET taken_at = now() - $2 * interval '1 hour' WHERE group_id = $1", [id, hours],
+    );
+    try {
+      await store.writeSnapshot(id, { old: '5' });
+      expect(await store.readForWatch?.(id, 'a')).toBe('stale');
+      const current = { old: '5', [SNAPSHOT_REVISION]: 'a' };
+      await store.writeSnapshot(id, current);
+      expect(await store.readForWatch?.(id, 'b')).toEqual(current);
+      await age(20);
+      expect(await store.readForWatch?.(id, 'a')).toBe('unchanged');
+      const { rows } = await pool.query("SELECT taken_at > now() - interval '1 minute' AS fresh FROM journal_snapshots WHERE group_id = $1", [id]);
+      expect(rows[0].fresh).toBe(true);
+      await age(25);
+      expect(await store.readForWatch?.(id, 'b')).toBe('stale');
+      expect(await store.counts?.([id])).toEqual({ subscriptions: 0, watched: 1 });
+    } finally {
+      await pool.end();
+    }
+  });
+
+  it('резервирует сводку атомарно, второй проход получает только новые отметки', async () => {
+    const results = await Promise.all([
+      store.claimNotifications?.(4242, ['a', 'b', 'c']),
+      store.claimNotifications?.(4242, ['c', 'b', 'a']),
+    ]);
+    expect(results.flat().sort()).toEqual(['a', 'b', 'c']);
+    expect(results.some((result) => result?.length === 3)).toBe(true);
+    expect(await store.claimNotifications?.(4242, ['a', 'b', 'd'])).toEqual(['d']);
   });
 
   it('помнит отправленные уведомления: одно событие чат получает один раз', async () => {

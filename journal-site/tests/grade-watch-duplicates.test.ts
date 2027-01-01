@@ -144,6 +144,17 @@ describe('уведомления не повторяются', () => {
     expect(lastGradeWatchRun()?.results[0]).toMatchObject({ groupId: 'g1', messages: 1 });
   });
 
+  it('показывает пропущенную группу и продолжает сверку остальных', async () => {
+    mocks.groups.mockResolvedValue([
+      { id: 'missing', groupName: 'Нет файла', filePath: '/b' },
+      { id: 'g1', groupName: 'ИСиП-25/9', filePath: '/a' },
+    ]);
+    mocks.data.mockRejectedValueOnce(new Error('недоступен')).mockResolvedValueOnce(journal(withNewFive));
+    await runGradeWatch();
+    expect(lastGradeWatchRun()?.skipped).toEqual(['Нет файла']);
+    expect(lastGradeWatchRun()?.results[0]).toMatchObject({ groupId: 'g1', messages: 1 });
+  });
+
   it('вставленная строка сдвигает всех — это перестройка, а не новые оценки', async () => {
     // Снимок с отпечатком списка студентов, как после любого прохода.
     store.snapshots.clear();
@@ -154,8 +165,10 @@ describe('уведомления не повторяются', () => {
 
     expect(result.restructured).toBe(true);
     expect(deliveries()).toBe(0);
-    // Следующая настоящая оценка после перестройки приходит как обычно.
-    const next = journal([['4', '5', '5', '', '', ''], ...before], ['Новиков Олег Петрович', ...NAMES]);
+    const newcomer = ['4', '5', '5', '', '', ''];
+    const other = journal([newcomer, ...before], ['Новиков Олег Петрович', ...NAMES]);
+    expect((await watchGroup('g1', 'ИСиП-25/9', other)).messages).toBe(0);
+    const next = journal([newcomer, ...withNewFive], ['Новиков Олег Петрович', ...NAMES]);
     expect((await watchGroup('g1', 'ИСиП-25/9', next)).messages).toBe(1);
   });
 
@@ -165,7 +178,7 @@ describe('уведомления не повторяются', () => {
       { studentId: 1, studentName: NAMES[0], subject: 'Математика', columnLabel: '3 сен', before: '', after: '4' },
       { studentId: 1, studentName: NAMES[0], subject: 'Математика', columnLabel: '4 сен', before: '', after: '5' },
     ];
-    expect([...movedMarks(changes)].map((change) => change.columnLabel)).toEqual(['3 сен']);
+    expect([...movedMarks(changes)].map((change) => change.columnLabel)).toEqual(['2 сен', '3 сен']);
 
     const relabelled = [['5', '', '4', '', '', ''], ...before.slice(1)];
     const result = await watchGroup('g1', 'ИСиП-25/9', journal(relabelled));
@@ -201,10 +214,88 @@ describe('уведомления не повторяются', () => {
     expect(mocks.send).not.toHaveBeenCalled();
   });
 
-  it('если база с отправленными недоступна, уведомление всё равно уходит', async () => {
+  it('ждёт восстановления базы и сверяет отправленные перед повтором', async () => {
     store.claimFails = true;
-
-    expect((await watchGroup('g1', 'ИСиП-25/9', journal(withNewFive))).messages).toBe(1);
+    const run = () => watchGroup('g1', 'ИСиП-25/9', journal(withNewFive));
+    expect(await run()).toMatchObject({ messages: 0, pending: 1, duplicates: 0 });
+    expect(deliveries()).toBe(0);
+    store.claimFails = false;
+    expect((await run()).messages).toBe(1);
+    expect((await run()).messages).toBe(0);
     expect(deliveries()).toBe(1);
+  });
+
+  it('после долгого простоя запоминает всё молча и присылает только следующую оценку', async () => {
+    const read = vi.fn().mockResolvedValueOnce('stale').mockImplementation(() => store.readSnapshot('g1'));
+    Object.assign(store, { readForWatch: read });
+    const data = journal([['5', '4', '4', '5', 'н', 'н/о'], ...before.slice(1)]);
+    expect(await watchGroup('g1', 'ИСиП-25/9', data)).toMatchObject({ baseline: true, messages: 0 });
+    expect(deliveries()).toBe(0);
+    data.students[0].subjects[0].grades[2].value = '5';
+    expect((await watchGroup('g1', 'ИСиП-25/9', data)).messages).toBe(1);
+    expect(deliveries()).toBe(1);
+  });
+
+  it('не сообщает об отработке и новом пропуске при переносе одной «н»', async () => {
+    store.snapshots.set('g1', buildSnapshot(journal([['н', '4', ''], ...before.slice(1)])));
+    const moved = journal([['', '4', 'Н'], ...before.slice(1)]);
+    expect(await watchGroup('g1', 'ИСиП-25/9', moved)).toMatchObject({ moved: 1, messages: 0 });
+    expect(deliveries()).toBe(0);
+  });
+
+  it('пропускает служебные пометки и разницу в написании пропуска', async () => {
+    store.snapshots.set('g1', buildSnapshot(journal([['ну', 'эн'], ...before.slice(1)])));
+    const notes = journal([['Н/У', 'э/н', 'н/о', 'н/у/о', '\\2', 'оп'], ...before.slice(1)]);
+    expect((await watchGroup('g1', 'ИСиП-25/9', notes)).messages).toBe(0);
+    expect(deliveries()).toBe(0);
+  });
+
+  it('отправляет серию одним сообщением и исключает уже полученное при повторной сверке', async () => {
+    const data = journal([['5', '4', '4', '5', 'н', 'н/о'], ...before.slice(1)]);
+    expect(await watchGroup('g1', 'ИСиП-25/9', data)).toMatchObject({ messages: 1, pending: 0 });
+    const text = mocks.send.mock.calls[0][1] as string;
+    expect(text).toContain('3 сен');
+    expect(text).toContain('4 сен');
+    expect(text).toContain('5 сен');
+    expect(text).not.toContain('н/о');
+    expect(store.delivered.size).toBe(3);
+    store.snapshots.set('g1', buildSnapshot(journal(before)));
+    expect(await watchGroup('g1', 'ИСиП-25/9', data)).toMatchObject({ messages: 0, duplicates: 3 });
+    expect(deliveries()).toBe(1);
+  });
+
+  it('после временного отказа сводка повторяется только для нужного чата', async () => {
+    store.subscriptions.push({ ...subscription, chatId: 43 });
+    const data = journal([['5', '4', '4', '5', 'н'], ...before.slice(1)]);
+    mocks.send.mockResolvedValueOnce('sent').mockResolvedValueOnce('retry');
+    expect(await watchGroup('g1', 'ИСиП-25/9', data)).toMatchObject({ messages: 1, pending: 3 });
+    expect(await watchGroup('g1', 'ИСиП-25/9', data)).toMatchObject({ messages: 1, pending: 0 });
+    expect(mocks.send.mock.calls.map(([id]) => id)).toEqual([42, 43, 43]);
+  });
+
+  it('ограничивает лавину сотен оценок одним сообщением и экранирует текст Excel', async () => {
+    const data = journal([['5', '4', ...Array<string>(250).fill('5')], ...before.slice(1)]);
+    const run = () => watchGroup('g1', 'А & Б <1>', data);
+    expect(await run()).toMatchObject({ messages: 1, pending: 0 });
+    expect(await run()).toMatchObject({ messages: 0, pending: 0 });
+    expect(deliveries()).toBe(1);
+    const text = mocks.send.mock.calls[0][1] as string;
+    expect(text).toContain('А &amp; Б &lt;1&gt;');
+    expect(text).toContain('Ещё изменений');
+    expect(text.length).toBeLessThan(4096);
+  });
+
+  it('различает две одинаковые оценки в один день и не теряет первую при повторе', async () => {
+    const data = journal([['5', '4', '5', '5'], ...before.slice(1)]);
+    const grades = data.students[0].subjects[0].grades;
+    grades[3].label = grades[2].label;
+    grades[3].occurrence = 2;
+    mocks.send.mockResolvedValueOnce('retry');
+    expect(await watchGroup('g1', 'ИСиП-25/9', data)).toMatchObject({ messages: 0, pending: 2 });
+    expect(await watchGroup('g1', 'ИСиП-25/9', data)).toMatchObject({ messages: 1, pending: 0 });
+    expect(store.delivered.size).toBe(2);
+    expect(mocks.send.mock.calls[1][1]).toContain('3 сен · №2');
+    grades[2].value = '4';
+    expect(await watchGroup('g1', 'ИСиП-25/9', data)).toMatchObject({ messages: 1, changes: 1 });
   });
 });
