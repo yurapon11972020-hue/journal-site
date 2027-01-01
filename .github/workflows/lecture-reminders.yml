@@ -70,4 +70,16 @@ jobs:
         timeout-minutes: 1
         env:
           GH_TOKEN: ${{ github.token }}
-        run: timeout --kill-after=3s 25s gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/lecture-reminders.yml/dispatches" -X POST -f ref=main
+        shell: bash
+        run: |
+          set -euo pipefail
+          for attempt in 1 2; do
+            if timeout --kill-after=2s 20s gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/lecture-reminders.yml/dispatches" -X POST -f ref=main; then
+              exit 0
+            fi
+            if (( attempt == 1 )); then
+              echo "::warning::Не удалось запустить следующую проверку. Повтор через 5 секунд."
+              sleep 5
+            fi
+          done
+          exit 1
