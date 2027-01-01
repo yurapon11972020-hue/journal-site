@@ -63,6 +63,36 @@ function subjectRows(groupName: string, studentMarks: string[][]): string[][] {
 }
 
 describe('объединённые клетки', () => {
+  it('считает варианты написания «н/у» одинаково и не включает снятые пропуски', () => {
+    const rows = subjectRows('ИСиП-25/9', [['Н\\У', 'H', 'н/о', 'н/у/о']]);
+    const buffer = buildWorkbook({ Математика: { rows } });
+    const data = parseJournalWorkbook(buffer, fileInfo(buffer));
+    expect(data.students[0].totalAbsences).toEqual({ valid: 1, invalid: 1 });
+  });
+
+  it('не подставляет чужую строку из листа с неоднозначным именем', () => {
+    const rows = subjectRows('ИСиП-25/9', [['4'], ['5']]);
+    const other = subjectRows('ИСиП-25/9', [['2'], ['3']]);
+    other[0][2] = 'Физика';
+    other[5][1] = other[4][1];
+    const buffer = buildWorkbook({ Математика: { rows }, Физика: { rows: other } });
+    const data = parseJournalWorkbook(buffer, fileInfo(buffer));
+    expect(data.students[0].subjects[1].grades).toEqual([]);
+  });
+
+  it('сохраняет номер второй пары с той же датой, даже когда у студента первая пуста', () => {
+    const rows = subjectRows('ИСиП-25/9', [['', '4', '5', ''], ['3', '5', '4', '']]);
+    rows[3][3] = rows[3][2];
+    const parse = () => {
+      const buffer = buildWorkbook({ Математика: { rows } });
+      return parseJournalWorkbook(buffer, fileInfo(buffer));
+    };
+    const first = parse().students[0].subjects[0].grades.find((grade) => grade.column === 'D');
+    expect(first?.occurrence).toBe(2);
+    rows[4][2] = '5';
+    expect(parse().students[0].subjects[0].grades.find((grade) => grade.column === 'D')).toEqual(first);
+  });
+
   it('объединение внутри строки студента не размножается по всем оценкам', () => {
     // Преподаватель объединил хвост строки и написал там пометку:
     // C5:F5. Значение лежит только в C5, остальные клетки пусты.

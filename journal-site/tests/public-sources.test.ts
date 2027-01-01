@@ -6,6 +6,7 @@ import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vites
 import * as XLSX from 'xlsx';
 
 import {
+  canCheckJournalGrades,
   getPublicMetaProblems,
   getPublicSourcesInfo,
   listJournalFiles,
@@ -119,6 +120,7 @@ const fakeFetch = vi.fn(async (input: string | URL | Request) => {
   }
 
   if (target.pathname === '/v1/disk/public/resources/download') {
+    if (key === GONE && !fileNames[key]) return json({ description: 'Not found' }, 404);
     return json({ href: `https://dl.test/f?k=${encodeURIComponent(key)}&p=${encodeURIComponent(innerPath)}` });
   }
 
@@ -391,6 +393,10 @@ describe('загрузка журнала группы', () => {
 
     const stale = await loadJournalFile(groups[0].filePath);
     expect(markerOf(stale.buffer)).toContain(FILE_A);
+    expect(canCheckJournalGrades(groups[0].filePath)).toBe(false);
+    downloadFailures = 0;
+    await startJournalCache();
+    expect(canCheckJournalGrades(groups[0].filePath)).toBe(true);
   });
 
   it('разовая осечка сети не оставляет группу без журнала', async () => {
@@ -423,7 +429,7 @@ describe('загрузка журнала группы', () => {
     expect(after[0].groupName).toBe('ИСиП-25/9');
   });
 
-  it('группа, файл которой Яндекс не находит, остаётся в списке', async () => {
+  it('ошибка только при запросе имени ещё не убирает группу из списка', async () => {
     process.env.YANDEX_DISK_PUBLIC_URLS = `${FILE_A},${GONE}`;
     vi.spyOn(console, 'error').mockImplementation(() => undefined);
 
@@ -435,6 +441,18 @@ describe('загрузка журнала группы', () => {
     // А причина видна в /api/groups.
     const problem = getPublicMetaProblems().find((item) => item.link.includes(GONE));
     expect(problem?.reason).toMatch(/не нашёл файл/i);
+  });
+
+  it('после 404 скачивания скрывает пустую кнопку до восстановления Excel по той же ссылке', async () => {
+    process.env.YANDEX_DISK_PUBLIC_URLS = `${FILE_A},${GONE}`;
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    await startJournalCache();
+    expect((await listJournalFiles()).map((group) => group.groupName)).toEqual(['ИСиП-25/9']);
+    expect(getPublicMetaProblems().some((item) => item.link.includes(GONE))).toBe(true);
+    fileNames[GONE] = 'ПД-24-2.xlsx';
+    await startJournalCache();
+    expect((await listJournalFiles()).map((group) => group.groupName)).toEqual(['ИСиП-25/9', 'ПД-24/2']);
+    expect(getPublicMetaProblems().some((item) => item.link.includes(GONE))).toBe(false);
   });
 
   it('когда файл по ссылке снова находится, группа получает настоящее имя', async () => {

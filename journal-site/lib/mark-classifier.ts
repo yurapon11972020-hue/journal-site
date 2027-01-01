@@ -194,6 +194,9 @@ export function classifyMarkValue(value: string | number | null | undefined): Cl
   }
 
   const numericText = key.replace(',', '.');
+  if (/^[1-5][+-]$/.test(numericText)) {
+    return { tone: toneFromNumericValue(Number(numericText[0])), displayText, isColored: true };
+  }
   if (/^[1-5](?:\.\d+)?$/.test(numericText)) {
     const numericValue = Number(numericText);
     const tone = toneFromNumericValue(numericValue);

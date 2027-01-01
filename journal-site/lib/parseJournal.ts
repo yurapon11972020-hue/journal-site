@@ -2,6 +2,7 @@ import * as XLSX from 'xlsx';
 
 import { filenameToGroupName } from '@/lib/group-files';
 import { formatGroupName, looksLikeGroupName, pickGroupName } from '@/lib/group-name';
+import { classifyMarkValue } from '@/lib/mark-classifier';
 import type {
   AbsenceSummary,
   GradeEntry,
@@ -29,6 +30,7 @@ interface SheetLessonColumn {
   monthLabel: string | null;
   dayLabel: string | null;
   label: string;
+  occurrence?: number;
 }
 
 
@@ -335,14 +337,6 @@ function parseNumber(value: unknown): number | null {
   return Number.isFinite(parsed) ? parsed : null;
 }
 
-function isInvalidAbsence(value: unknown): boolean {
-  return normalizeName(value) === 'н';
-}
-
-function isValidAbsence(value: unknown): boolean {
-  return normalizeName(value) === 'н/у';
-}
-
 function collectNumberedRows(sheet: XLSX.WorkSheet): Array<{ row: number; name: string }> {
   const ref = sheet['!ref'];
   if (!ref) {
@@ -539,6 +533,7 @@ function buildLessonColumns(
   rosterRows: number[],
 ): SheetLessonColumn[] {
   const columns: SheetLessonColumn[] = [];
+  const occurrences = new Map<string, number>();
   let lastMonthLabel = '';
 
   // Идём по всей ширине листа, а не до первого столбца «Средний».
@@ -582,12 +577,17 @@ function buildLessonColumns(
     }
 
     const columnLetter = XLSX.utils.encode_col(col - 1);
+    const label = buildLessonLabel(monthLabel || null, dayLabel || null, columnLetter);
+    // Учитываем и пустые клетки. Позднее заполнение первой пары не сдвинет вторую.
+    const occurrence = (occurrences.get(label) ?? 0) + 1;
+    occurrences.set(label, occurrence);
     columns.push({
       index: col,
       column: columnLetter,
       monthLabel: monthLabel ? normalizeSpaces(monthLabel) : null,
       dayLabel: dayLabel ? normalizeSpaces(dayLabel) : null,
-      label: buildLessonLabel(monthLabel || null, dayLabel || null, columnLetter),
+      label,
+      ...(occurrence > 1 ? { occurrence } : {}),
     });
   }
 
@@ -745,11 +745,12 @@ function parseStudentSubject(
       coveredUntil = position + span - 1;
     }
 
-    if (isValidAbsence(rawValue)) {
+    const tone = classifyMarkValue(stringValue).tone;
+    if (tone === 'valid-absence') {
       absences.valid += 1;
     }
 
-    if (isInvalidAbsence(rawValue)) {
+    if (tone === 'absence') {
       absences.invalid += 1;
     }
 
@@ -763,6 +764,7 @@ function parseStudentSubject(
       monthLabel: lesson.monthLabel,
       dayLabel: lesson.dayLabel,
       label: lesson.label,
+      ...(lesson.occurrence ? { occurrence: lesson.occurrence } : {}),
       value: stringValue,
       ...(span > 1 ? { span } : {}),
     });
@@ -783,17 +785,22 @@ function buildRowResolver(sheet: XLSX.WorkSheet): (studentName: string, index: n
   const numberedRows = collectNumberedRows(sheet);
 
   if (numberedRows.length > 0) {
-    const rowsByName = new Map<string, number>();
+    const rowsByName = new Map<string, number | null>();
 
     for (const entry of numberedRows) {
-      rowsByName.set(normalizeName(entry.name), entry.row);
+      const name = normalizeName(entry.name);
+      rowsByName.set(name, rowsByName.has(name) ? null : entry.row);
     }
 
     return (studentName: string) => rowsByName.get(normalizeName(studentName)) ?? null;
   }
 
   const fallbackStartRow = 5;
-  return (_studentName: string, index: number) => fallbackStartRow + index;
+  return (studentName: string, index: number) => {
+    const row = fallbackStartRow + index;
+    const name = getOwnCellText(sheet, row, 2);
+    return !name || normalizeName(name) === normalizeName(studentName) ? row : null;
+  };
 }
 
 function isReportCardHeaderRow(sheet: XLSX.WorkSheet, row: number): boolean {

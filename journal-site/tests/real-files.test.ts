@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import * as XLSX from 'xlsx';
 
+import { buildSnapshot } from '@/lib/grade-watch';
 import { parseJournalWorkbook } from '@/lib/parseJournal';
 
 /**
@@ -14,9 +15,12 @@ import { parseJournalWorkbook } from '@/lib/parseJournal';
 const dir = '.test-data';
 const files = fs.existsSync(dir) ? fs.readdirSync(dir).filter((name) => name.endsWith('.xlsx')) : [];
 
-/** Оценка — это цифра, «н» или «н/у». Всё длиннее — подпись из объединения. */
-function looksLikeMark(value: string): boolean {
-  return /^(\d([.,]\d)?|н|н\/у|осв|зач|незач)$/i.test(value.trim());
+function normalized(value: unknown): string {
+  return String(value ?? '').replace(/\s+/g, ' ').trim();
+}
+
+function nameKey(value: unknown): string {
+  return normalized(value).toLowerCase().replace(/ё/g, 'е');
 }
 
 function parse(file: string) {
@@ -46,38 +50,41 @@ describe.skipIf(files.length === 0)('настоящие журналы', () => {
     }
   });
 
-  it.each(files)('%s: ни одна подпись не растеклась по строке', (file) => {
-    const buffer = fs.readFileSync(path.join(dir, file));
-    const data = parseJournalWorkbook(buffer, {
-      buffer,
-      source: 'local',
-      sourceDetails: path.join(dir, file),
-      fileName: file,
-    });
-
+  it.each(files)('%s: каждая показанная отметка есть в своей ячейке Excel', (file) => {
+    const workbook = XLSX.read(fs.readFileSync(path.join(dir, file)));
+    const data = parse(file);
     expect(data.groupName).toBeTruthy();
     expect(data.studentCount).toBeGreaterThan(0);
 
-    const smeared: string[] = [];
-
-    for (const student of data.students) {
-      for (const subject of student.subjects) {
-        const counts = new Map<string, number>();
-        for (const grade of subject.grades) {
-          if (looksLikeMark(grade.value)) {
-            continue;
+    // Три настоящих «н/о» в разные дни допустимы. Объединение ячеек не должно
+    // создавать ни одной лишней записи, даже если она появилась только дважды.
+    const mismatches: string[] = [];
+    let checked = 0;
+    for (const [index, meta] of data.subjects.entries()) {
+      const sheet = workbook.Sheets[meta.sheetName];
+      const last = XLSX.utils.decode_range(sheet['!ref']!).e.r + 1;
+      const rows = new Map<string, number>();
+      for (let row = 1; row <= last; row++) {
+        const name = nameKey(sheet[`B${row}`]?.v);
+        if (name && !rows.has(name)) rows.set(name, row);
+      }
+      for (const student of data.students) {
+        const row = rows.get(nameKey(student.name));
+        const seen = new Set<string>();
+        for (const grade of student.subjects[index].grades) {
+          const address = `${grade.column}${row}`;
+          const cell = sheet[address];
+          if (seen.has(address) || normalized(cell?.w || cell?.v) !== grade.value) {
+            // Адреса достаточно для диагностики, имена и отметки в лог не пишем.
+            mismatches.push(`лист ${index + 1}, ${address}`);
           }
-          counts.set(grade.value, (counts.get(grade.value) ?? 0) + 1);
-        }
-
-        for (const [value, count] of counts) {
-          if (count >= 3) {
-            smeared.push(`${student.name} / ${subject.subjectName}: «${value}» ×${count}`);
-          }
+          seen.add(address);
+          checked++;
         }
       }
     }
-
-    expect(smeared).toEqual([]);
+    expect(checked).toBeGreaterThan(0);
+    expect(mismatches).toEqual([]);
+    expect(Object.keys(buildSnapshot(data))).toHaveLength(checked);
   });
 });

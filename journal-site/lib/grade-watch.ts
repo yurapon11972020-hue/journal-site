@@ -1,14 +1,15 @@
 import crypto from 'node:crypto';
 
 import { getJournalDataByPath, getJournalGroups } from '@/lib/journal';
+import { classifyMarkValue } from '@/lib/mark-classifier';
 import { describeChange, type JournalChange } from '@/lib/notify-messages';
 import { PUBLIC_JOURNAL_REPLACEMENTS } from '@/lib/public-journal-replacements';
-import { getSubscriptionStore, type MarksSnapshot, type Subscription, type SubscriptionStore } from '@/lib/subscriptions';
-import { sendNotificationText, sendWidget, type NotificationDelivery } from '@/lib/telegram';
+import { getSubscriptionStore, normalizedStudentName, SNAPSHOT_REVISION, type MarksSnapshot, type Subscription, type SubscriptionStore } from '@/lib/subscriptions';
+import { escapeHtml, sendNotificationText, sendWidget, type NotificationDelivery } from '@/lib/telegram';
 import type { JournalData } from '@/lib/types';
 import { widgetsEnabledFor } from '@/lib/widget-settings';
 import { gradeAlertWidget } from '@/lib/widgets/grade-alert';
-import type { WidgetMessage } from '@/lib/widgets/kit';
+import { canCheckJournalGrades } from '@/lib/yandex-disk';
 
 /** Больше этого за один проход не шлём — защита от лавины после сбоя. */
 const MAX_MESSAGES_PER_RUN = 60;
@@ -17,10 +18,6 @@ const MAX_MESSAGES_PER_RUN = 60;
 const SOURCE_MARKER = '__journal_source_and_roster__';
 /** Отпечаток списка студентов: номер строки и имя. Тоже не ключ оценки. */
 const ROSTER_MARKER = '__roster__';
-
-function normalizedStudentName(name: string): string {
-  return name.normalize('NFC').trim().replace(/\s+/g, ' ').toLocaleLowerCase('ru').replace(/ё/g, 'е');
-}
 
 /** Перестановка строк или переименование листов требует нового исходного снимка. */
 function replacementSourceVersion(url: string, data: JournalData): string {
@@ -36,12 +33,13 @@ function replacementSourceVersion(url: string, data: JournalData): string {
  * (вставили или убрали студента), под тем же номером теперь другой человек.
  */
 function rosterVersion(data: JournalData): string {
-  return crypto.createHash('sha256').update(JSON.stringify(
+  return crypto.createHash('sha256').update(JSON.stringify([
     data.students.map((student) => [student.id, normalizedStudentName(student.name)]),
-  )).digest('hex');
+    data.subjects.map((subject) => subject.subjectName).sort(),
+  ])).digest('hex');
 }
 
-/** Числовой ID — позиция в Excel; после замены файла подписчика сверяем по имени. */
+/** Числовой ID — позиция в Excel; при каждой проверке подписчика сверяем по имени. */
 function subscriptionsForCurrentRoster(subscriptions: Subscription[], data: JournalData): Subscription[] {
   const idsByName = new Map<string, number[]>();
   for (const student of data.students) {
@@ -80,23 +78,24 @@ function subscriptionsForCurrentRoster(subscriptions: Subscription[], data: Jour
  * в названии предмета может встретиться что угодно, и любой символ-разделитель
  * рано или поздно ломает разбор обратно.
  */
-function snapshotKey(studentId: number, subject: string, column: string): string {
-  return JSON.stringify([studentId, subject, column]);
+function snapshotKey(studentId: number, subject: string, column: string, occurrence?: number): string {
+  return JSON.stringify(occurrence ? [studentId, subject, column, occurrence] : [studentId, subject, column]);
 }
 
-function parseSnapshotKey(key: string): { studentId: number; subject: string; column: string } | null {
+function parseSnapshotKey(key: string): { studentId: number; subject: string; column: string; occurrence?: number } | null {
   try {
     const parsed = JSON.parse(key) as unknown;
-    if (!Array.isArray(parsed) || parsed.length !== 3) {
+    if (!Array.isArray(parsed) || (parsed.length !== 3 && parsed.length !== 4)) {
       return null;
     }
 
-    const [studentId, subject, column] = parsed;
+    const [studentId, subject, column, occurrence] = parsed;
+    if (occurrence !== undefined && (!Number.isInteger(occurrence) || occurrence < 2)) return null;
     if (typeof studentId !== 'number' || typeof subject !== 'string' || typeof column !== 'string') {
       return null;
     }
 
-    return { studentId, subject, column };
+    return { studentId, subject, column, occurrence };
   } catch {
     return null;
   }
@@ -108,12 +107,15 @@ export function buildSnapshot(data: JournalData): MarksSnapshot {
 
   for (const student of data.students) {
     for (const subject of student.subjects) {
+      const positions = new Map<string, number>();
       for (const grade of subject.grades) {
+        const position = grade.occurrence ?? (positions.get(grade.label) ?? 0) + 1;
+        positions.set(grade.label, position);
         const value = grade.value.trim();
         if (!value) {
           continue;
         }
-        marks[snapshotKey(student.id, subject.subjectName, grade.label)] = value;
+        marks[snapshotKey(student.id, subject.subjectName, grade.label, position > 1 ? position : undefined)] = value;
       }
     }
   }
@@ -133,7 +135,7 @@ export function diffSnapshots(
   for (const key of keys) {
     const before = previous[key] ?? '';
     const after = current[key] ?? '';
-    if (before === after) {
+    if (before === after || markKey(before) === markKey(after)) {
       continue;
     }
 
@@ -147,6 +149,7 @@ export function diffSnapshots(
       studentName: studentNames.get(parsed.studentId) ?? 'Студент',
       subject: parsed.subject,
       columnLabel: parsed.column,
+      ...(parsed.occurrence ? { occurrence: parsed.occurrence } : {}),
       before,
       after,
     });
@@ -192,6 +195,11 @@ const RESTRUCTURE_SHARE = 0.2;
 const RESTRUCTURE_MIN_CHANGES = 10;
 
 function markKey(value: string): string {
+  const { tone } = classifyMarkValue(value);
+  if (tone === 'empty') return '';
+  if (tone === 'absence') return 'н';
+  if (tone === 'valid-absence') return 'н/у';
+  if (tone === 'electronic-absence') return 'эн';
   return value.replace(/ /g, ' ').trim().toLowerCase().replace(/ё/g, 'е').replace(/\s+/g, '');
 }
 
@@ -207,6 +215,7 @@ export function notificationFingerprint(groupId: string, change: JournalChange):
     change.subject.trim(),
     change.columnLabel.trim(),
     markKey(change.after),
+    ...(change.occurrence ? [change.occurrence] : []),
   ])).digest('hex').slice(0, 40);
 }
 
@@ -215,21 +224,24 @@ export function notificationFingerprint(groupId: string, change: JournalChange):
  * студента по тому же предмету: поправили дату занятия, новой оценки нет.
  */
 export function movedMarks(changes: JournalChange[]): Set<JournalChange> {
-  const removed = new Map<string, number>();
+  const removed = new Map<string, JournalChange[]>();
   for (const change of changes) {
-    if (change.before.trim() && !change.after.trim()) {
+    if (markKey(change.before) && !markKey(change.after)) {
       const key = JSON.stringify([change.studentId, change.subject, markKey(change.before)]);
-      removed.set(key, (removed.get(key) ?? 0) + 1);
+      const entries = removed.get(key) ?? [];
+      entries.push(change);
+      removed.set(key, entries);
     }
   }
 
   const moved = new Set<JournalChange>();
   for (const change of changes) {
-    if (change.before.trim() || !change.after.trim()) continue;
+    if (markKey(change.before) || !markKey(change.after)) continue;
     const key = JSON.stringify([change.studentId, change.subject, markKey(change.after)]);
-    const left = removed.get(key) ?? 0;
-    if (left > 0) {
-      removed.set(key, left - 1);
+    const original = removed.get(key)?.pop();
+    if (original) {
+      // Обе стороны переноса, иначе исчезнувшая «н» станет ложной отработкой.
+      moved.add(original);
       moved.add(change);
     }
   }
@@ -243,15 +255,78 @@ export function looksRestructured(previous: MarksSnapshot, changes: JournalChang
   return disturbed >= RESTRUCTURE_MIN_CHANGES && disturbed >= existing * RESTRUCTURE_SHARE;
 }
 
-/** Резервирует отправку; false — такая отправка уже была. Ошибка базы не глушит уведомление. */
-async function firstDelivery(store: SubscriptionStore, chatId: number, fingerprint: string): Promise<boolean> {
-  if (!store.claimNotification) return true;
-  try {
-    return await store.claimNotification(chatId, fingerprint);
-  } catch (error) {
-    console.error(`[уведомления] Не удалось сверить с отправленными для чата ${chatId}:`, error);
-    return true;
+function revisionOf(snapshot: MarksSnapshot): string {
+  return crypto.createHash('sha256').update(JSON.stringify(snapshot)).digest('hex');
+}
+
+interface Alert {
+  key: string;
+  fingerprint: string;
+  change: JournalChange;
+  text: string;
+}
+
+/** При ошибке сверки пропускаем отправку до следующего прохода. */
+async function reserve(store: SubscriptionStore, chatId: number, alerts: Alert[], pending: Set<string>) {
+  if (store.claimNotifications) {
+    try {
+      const claimed = new Set(await store.claimNotifications(chatId, alerts.map((item) => item.fingerprint)));
+      return { accepted: alerts.filter((item) => claimed.has(item.fingerprint)), duplicates: alerts.length - claimed.size };
+    } catch {
+      for (const item of alerts) pending.add(item.key);
+      console.warn('[уведомления] База не подтвердила резерв. Сверка отложена.');
+      return { accepted: [], duplicates: 0 };
+    }
   }
+  if (!store.claimNotification) return { accepted: alerts, duplicates: 0 };
+  const claimed: Alert[] = [];
+  let duplicates = 0;
+  for (const item of alerts) {
+    try {
+      if (await store.claimNotification(chatId, item.fingerprint)) claimed.push(item);
+      else duplicates++;
+    } catch {
+      pending.add(item.key);
+      console.warn('[уведомления] База не подтвердила резерв. Сверка отложена.');
+    }
+  }
+  return { accepted: claimed, duplicates };
+}
+
+function lessonLabel(change: JournalChange): string {
+  return change.columnLabel + (change.occurrence ? ` · №${change.occurrence}` : '');
+}
+
+/** Один текст на чат и группу. Запас под итоговую строку и лимит Telegram. */
+function alertText(groupName: string, alerts: Alert[]): string {
+  if (alerts.length === 1) {
+    const { text, change } = alerts[0];
+    return escapeHtml(`${text} · ${lessonLabel(change)}`);
+  }
+  const multiple = new Set(alerts.map(({ change }) => change.studentId)).size > 1;
+  let text = `📚 ${groupName} · изменений в журнале — ${alerts.length}`;
+  for (const [index, { change }] of alerts.entries()) {
+    const name = multiple ? `${change.studentName} · ` : '';
+    const before = change.before ? change.before + ' → ' : '';
+    const line = `\n• ${name}${change.subject} (${lessonLabel(change)}) — ${before}${change.after || 'снято'}`;
+    if (text.length + line.length > 3900) {
+      text += `\nЕщё изменений в журнале — ${alerts.length - index}.`;
+      break;
+    }
+    text += line;
+  }
+  return escapeHtml(text);
+}
+
+async function deliver(chatId: number, groupName: string, data: JournalData, alerts: Alert[]): Promise<NotificationDelivery> {
+  if (alerts.length === 1 && await widgetsEnabledFor(chatId)) {
+    const widget = gradeAlertWidget(alerts[0].change, data);
+    if (widget) {
+      const delivery = await sendWidget(chatId, widget);
+      if (delivery !== 'failed') return delivery;
+    }
+  }
+  return sendNotificationText(chatId, alertText(groupName, alerts));
 }
 
 /**
@@ -268,10 +343,21 @@ export async function watchGroup(groupId: string, groupName: string, data: Journ
   if (replacement) {
     current[SOURCE_MARKER] = replacementSourceVersion(replacement.url, data);
   }
-  const previous = await store.readSnapshot(groupId);
-
-  if (!previous || (replacement && previous[SOURCE_MARKER] !== current[SOURCE_MARKER])) {
+  const revision = revisionOf(current);
+  const previous = store.readForWatch
+    ? await store.readForWatch(groupId, revision)
+    : await store.readSnapshot(groupId);
+  if (previous === 'unchanged') {
+    return { groupId, groupName, baseline: false, changes: 0, messages: 0, pending: 0 };
+  }
+  const save = async () => {
+    // При отложенных отправках отпечаток должен описывать сохранённую версию.
+    current[SNAPSHOT_REVISION] = revisionOf(current);
     await store.writeSnapshot(groupId, current);
+  };
+
+  if (!previous || previous === 'stale' || (replacement && previous[SOURCE_MARKER] !== current[SOURCE_MARKER])) {
+    await save();
     return { groupId, groupName, baseline: true, changes: 0, messages: 0 };
   }
 
@@ -281,23 +367,22 @@ export async function watchGroup(groupId: string, groupName: string, data: Journ
   const rosterMoved = Boolean(previous[ROSTER_MARKER]) && previous[ROSTER_MARKER] !== current[ROSTER_MARKER];
 
   if (!changes.length && !rosterMoved) {
-    if (!previous[ROSTER_MARKER]) await store.writeSnapshot(groupId, current);
-    return { groupId, groupName, baseline: false, changes: 0, messages: 0 };
+    if (previous[SNAPSHOT_REVISION] !== revision) await save();
+    return { groupId, groupName, baseline: false, changes: 0, messages: 0, pending: 0 };
   }
 
   // Вставленная строка или поправленные даты сдвигают отметки: это не новые
   // оценки, и рассылать их заново нельзя. Снимок просто становится новым.
   if (rosterMoved || looksRestructured(previous, changes)) {
     console.warn(`[уведомления] Журнал «${groupName}» перестроен (${changes.length} изменений) — снимок обновлён без рассылки.`);
-    await store.writeSnapshot(groupId, current);
+    await save();
     return { groupId, groupName, baseline: true, changes: changes.length, messages: 0, restructured: true };
   }
 
   const moved = movedMarks(changes);
   const savedSubscriptions = await store.listByGroup(groupId);
-  const subscriptions = replacement
-    ? subscriptionsForCurrentRoster(savedSubscriptions, data)
-    : savedSubscriptions;
+  const subscriptions = subscriptionsForCurrentRoster(savedSubscriptions, data);
+  const byChat = new Map<number, Alert[]>();
   let attempts = 0;
   let sent = 0;
   let failed = 0;
@@ -314,51 +399,44 @@ export async function watchGroup(groupId: string, groupName: string, data: Journ
     if (!text) {
       continue;
     }
-    const fingerprint = notificationFingerprint(groupId, change);
-    const key = snapshotKey(change.studentId, change.subject, change.columnLabel);
-    // Карточка одна на изменение: собирается при первом подписчике, которому она нужна.
-    let widget: WidgetMessage | null | undefined;
-
+    const key = snapshotKey(change.studentId, change.subject, change.columnLabel, change.occurrence);
+    const alert = { key, change, text, fingerprint: notificationFingerprint(groupId, change) };
     for (const subscription of subscriptions) {
-      if (!matchesSubscription(subscription, change)) {
-        continue;
-      }
-      if (attempts >= MAX_MESSAGES_PER_RUN) {
-        pending.add(key);
-        break;
-      }
-      if (!(await firstDelivery(store, subscription.chatId, fingerprint))) {
-        duplicates += 1;
-        continue;
-      }
+      if (!matchesSubscription(subscription, change)) continue;
+      const alerts = byChat.get(subscription.chatId) ?? [];
+      alerts.push(alert);
+      byChat.set(subscription.chatId, alerts);
+    }
+  }
 
-      attempts += 1;
-      let delivery: NotificationDelivery = 'retry';
-      try {
-        let cardDelivery: Awaited<ReturnType<typeof sendWidget>> = 'failed';
-        if (await widgetsEnabledFor(subscription.chatId)) {
-          if (widget === undefined) widget = gradeAlertWidget(change, data);
-          if (widget) cardDelivery = await sendWidget(subscription.chatId, widget);
-        }
-        delivery = cardDelivery === 'failed' ? await sendNotificationText(subscription.chatId, text) : cardDelivery;
-      } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        console.error(`[уведомления] Не удалось подготовить сообщение: ${message}`);
-      }
+  for (const [chatId, alerts] of byChat) {
+    if (attempts >= MAX_MESSAGES_PER_RUN) {
+      for (const item of alerts) pending.add(item.key);
+      continue;
+    }
+    const { accepted: claimed, duplicates: skipped } = await reserve(store, chatId, alerts, pending);
+    duplicates += skipped;
+    if (!claimed.length) continue;
 
-      if (delivery === 'sent') {
-        sent += 1;
-      } else if (delivery === 'unknown') {
-        uncertain += 1;
-      } else {
-        failed += 1;
-        if (delivery === 'retry' && (store.releaseNotification || !store.claimNotification)) {
-          try {
-            await store.releaseNotification?.(subscription.chatId, fingerprint);
-            pending.add(key);
-          } catch (error) {
-            console.error('[уведомления] Не удалось снять резерв отправки:', error);
-          }
+    attempts += 1;
+    let delivery: NotificationDelivery = 'retry';
+    try {
+      delivery = await deliver(chatId, groupName, data, claimed);
+    } catch {
+      console.error('[уведомления] Не удалось подготовить сообщение.');
+    }
+
+    if (delivery === 'sent') sent += 1;
+    else if (delivery === 'unknown') uncertain += 1;
+    else {
+      failed += 1;
+      if (delivery !== 'retry') continue;
+      for (const item of claimed) {
+        try {
+          await store.releaseNotification?.(chatId, item.fingerprint);
+          pending.add(item.key);
+        } catch {
+          console.error('[уведомления] Не удалось снять резерв отправки.');
         }
       }
     }
@@ -370,18 +448,24 @@ export async function watchGroup(groupId: string, groupName: string, data: Journ
     if (previous[key] === undefined) delete current[key];
     else current[key] = previous[key];
   }
-  await store.writeSnapshot(groupId, current);
+  await save();
 
   return {
     groupId, groupName, baseline: false, changes: changes.length, messages: sent,
-    failed, uncertain, pending: pending.size, duplicates, moved: moved.size,
+    failed, uncertain, pending: pending.size, duplicates, moved: moved.size / 2,
   };
+}
+
+interface GradeWatchRun {
+  at: number;
+  results: WatchResult[];
+  skipped: string[];
 }
 
 interface GradeWatchRuntime {
   running: Promise<WatchResult[]> | null;
   /** Последний проход — для владельца бота (команда /notify_status). */
-  lastRun: { at: number; results: WatchResult[] } | null;
+  lastRun: GradeWatchRun | null;
 }
 
 /** Общее на процесс: таймер обновления и бот могут жить в разных сборках Next.js. */
@@ -392,25 +476,31 @@ function gradeWatchRuntime(): GradeWatchRuntime {
   return store[key];
 }
 
-export function lastGradeWatchRun(): { at: number; results: WatchResult[] } | null {
+export function lastGradeWatchRun(): GradeWatchRun | null {
   return gradeWatchRuntime().lastRun;
 }
 
 async function executeGradeWatch(): Promise<WatchResult[]> {
   const groups = await getJournalGroups();
   const results: WatchResult[] = [];
+  const skipped: string[] = [];
 
   for (const group of groups) {
     try {
-      const data = await getJournalDataByPath(group.filePath);
+      const data = canCheckJournalGrades(group.filePath) ? await getJournalDataByPath(group.filePath) : null;
+      if (!data || !canCheckJournalGrades(group.filePath)) {
+        skipped.push(group.groupName);
+        continue;
+      }
       results.push(await watchGroup(group.id, group.groupName, data));
     } catch (error) {
+      skipped.push(group.groupName);
       const message = error instanceof Error ? error.message : String(error);
       console.error(`[уведомления] Группа «${group.groupName}» пропущена: ${message}`);
     }
   }
 
-  gradeWatchRuntime().lastRun = { at: Date.now(), results };
+  gradeWatchRuntime().lastRun = { at: Date.now(), results, skipped };
   return results;
 }
 

@@ -5,6 +5,8 @@ export interface GradeEntry {
   monthLabel: string | null;
   dayLabel: string | null;
   label: string;
+  /** Номер занятия среди колонок с одной датой, начиная со второго. */
+  occurrence?: number;
   value: string;
   /**
    * Сколько столбцов занятий занимает клетка.

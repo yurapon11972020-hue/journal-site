@@ -6,7 +6,7 @@ import { kickBroadcastDrain } from '@/lib/broadcast-scheduler';
 import { getBroadcastStore } from '@/lib/broadcast-store';
 import { getScheduleData } from '@/lib/lecture-sources';
 import { getLectureStore, type LectureMode } from '@/lib/lecture-subscriptions';
-import { getSubscriptionStore, type Subscription } from '@/lib/subscriptions';
+import { getSubscriptionStore, normalizedStudentName, type Subscription } from '@/lib/subscriptions';
 import {
   answerCallback,
   deleteMessage,
@@ -109,11 +109,14 @@ function gradeWatchStatus(): string {
   const time = new Date(run.at).toLocaleTimeString('ru-RU', { timeZone: 'Asia/Yekaterinburg', hour: '2-digit', minute: '2-digit' });
   const total = (pick: (item: WatchResult) => number | undefined) => run.results.reduce((sum, item) => sum + (pick(item) ?? 0), 0);
   const restructured = run.results.filter((item) => item.restructured).map((item) => item.groupName);
+  const baselines = run.results.filter((item) => item.baseline && !item.restructured).map((item) => item.groupName);
   return [
     `🔔 Последняя проверка оценок в ${time}: групп ${run.results.length}, изменений ${total((item) => item.changes)}, отправлено ${total((item) => item.messages)}.`,
     `Отказов Telegram: ${total((item) => item.failed)}, без подтверждения: ${total((item) => item.uncertain)}, отложено отметок: ${total((item) => item.pending)}.`,
     `Повторов не отправлено: ${total((item) => item.duplicates)}, отметок с поправленной датой: ${total((item) => item.moved)}.`,
     restructured.length ? `Журнал перестроен, снимок обновлён без рассылки: ${restructured.map(escapeHtml).join(', ')}.` : '',
+    baselines.length ? `Сохранено без рассылки при первой проверке или после перерыва — ${baselines.map(escapeHtml).join(', ')}.` : '',
+    run.skipped.length ? `Не удалось проверить — ${run.skipped.map(escapeHtml).join(', ')}. Повторю при следующем обновлении.` : '',
   ].filter(Boolean).join('\n');
 }
 
@@ -244,12 +247,12 @@ async function rememberPrivateChat(chatId: number, chatType?: string): Promise<v
 }
 
 async function loadGroupData(groups: JournalGroupRef[], gi: number): Promise<{ data: JournalData; gi: number; group: JournalGroupRef }> {
-  const group = groups[gi] ?? groups[0];
+  const group = groups[gi];
   if (!group) {
-    throw new Error('Список групп пуст. Проверь ссылку на Яндекс.Диск.');
+    throw new Error('Группа сейчас недоступна. Открой список групп заново.');
   }
   const data = await getJournalDataByPath(group.filePath);
-  return { data, gi: groups[gi] ? gi : 0, group };
+  return { data, gi, group };
 }
 
 /** Подписки этого чата на эту группу. */
@@ -258,27 +261,17 @@ async function chatSubscriptions(chatId: number, groupId: string): Promise<Subsc
   return all.filter((item) => item.groupId === groupId);
 }
 
-/** У старой ссылки ИСиП(Р)-24/1 и нового файла один ID группы, а номера строк могли измениться. */
-const REPLACED_ISIP_R_GROUP_ID = 'X0p3qpi4K5zZhKZU';
-
-function normalizedStudentName(name: string): string {
-  return name.normalize('NFC').trim().replace(/\s+/g, ' ').toLocaleLowerCase('ru').replace(/ё/g, 'е');
-}
-
 function currentStudent(data: JournalData, studentId: number): JournalData['students'][number] | null {
   const student = data.students.find((item) => item.id === studentId);
-  if (!student) return null;
+  if (!student || !normalizedStudentName(student.name)) return null;
   return data.students.filter((item) => normalizedStudentName(item.name) === normalizedStudentName(student.name)).length === 1
     ? student
     : null;
 }
 
 function matchingSubscriptions(
-  list: Subscription[], groupId: string, data: JournalData, studentId: number,
+  list: Subscription[], data: JournalData, studentId: number,
 ): Subscription[] {
-  if (groupId !== REPLACED_ISIP_R_GROUP_ID) {
-    return list.filter((item) => item.studentId === studentId);
-  }
   const student = currentStudent(data, studentId);
   return student ? list.filter((item) => normalizedStudentName(item.studentName) === normalizedStudentName(student.name)) : [];
 }
@@ -295,8 +288,7 @@ function mergedSubscription(matches: Subscription[], studentId: number): Subscri
   };
 }
 
-function validStudentButton(groupId: string, data: JournalData, studentId: number, key?: string, subjectIndex?: number): boolean {
-  if (groupId !== REPLACED_ISIP_R_GROUP_ID) return true;
+function validStudentButton(data: JournalData, studentId: number, key?: string, subjectIndex?: number): boolean {
   const student = currentStudent(data, studentId);
   const subjectName = subjectIndex === undefined ? undefined : subjectNames(data)[subjectIndex];
   // Старые кнопки содержат только номер строки: после смены Excel он небезопасен.
@@ -332,9 +324,6 @@ function withWidget(
 
 async function notificationMenu(data: JournalData, gi: number, groupId: string, chatId: number, widgets: boolean): Promise<BotScreen> {
   const list = await chatSubscriptions(chatId, groupId);
-  if (groupId !== REPLACED_ISIP_R_GROUP_ID) {
-    return withWidget(notifyMenuScreen(data, gi, list), widgets, () => notifyMenuWidget(data, list));
-  }
 
   const visible: Subscription[] = [];
   const missing: Subscription[] = [];
@@ -348,7 +337,7 @@ async function notificationMenu(data: JournalData, gi: number, groupId: string, 
     }
     if (usedNames.has(name)) continue;
     usedNames.add(name);
-    const merged = mergedSubscription(matchingSubscriptions(list, groupId, data, student.id), student.id);
+    const merged = mergedSubscription(matchingSubscriptions(list, data, student.id), student.id);
     if (merged) visible.push(merged);
   }
 
@@ -368,7 +357,7 @@ async function notificationMenu(data: JournalData, gi: number, groupId: string, 
 
 async function refreshedNotificationMenu(data: JournalData, gi: number, groupId: string, chatId: number, widgets: boolean): Promise<BotScreen> {
   const screen = await notificationMenu(data, gi, groupId, chatId, widgets);
-  screen.text = `Кнопки обновлены после замены журнала. Выбери студента ещё раз.\n\n${screen.text}`;
+  screen.text = `Кнопки обновлены. Выбери студента ещё раз.\n\n${screen.text}`;
   return screen;
 }
 
@@ -440,6 +429,9 @@ async function buildScreen(action: string, chatId: number): Promise<BotScreen> {
     const parts = action.split(':');
     const kind = parts[0];
     const gi = Number.parseInt(parts[1] ?? '0', 10) || 0;
+    if (!groups[gi]) {
+      return withWidget(groupsScreen(groups, await widgetToggleFor(chatId, 'grp')), widgets, () => homeWidget(groups.length));
+    }
     const a = Number.parseInt(parts[2] ?? '0', 10) || 0;
     const b = Number.parseInt(parts[3] ?? '0', 10) || 0;
 
@@ -499,20 +491,20 @@ async function buildScreen(action: string, chatId: number): Promise<BotScreen> {
       }
       case 'wp': {
         const { data, group } = await loadGroupData(groups, gi);
-        if (!validStudentButton(group.id, data, a, parts[3])) {
+        if (!validStudentButton(data, a, parts[3])) {
           return refreshedNotificationMenu(data, gi, group.id, chatId, widgets);
         }
-        const matches = matchingSubscriptions(await chatSubscriptions(chatId, group.id), group.id, data, a);
+        const matches = matchingSubscriptions(await chatSubscriptions(chatId, group.id), data, a);
         const subscription = mergedSubscription(matches, a);
         return withWidget(
-          notifyStudentScreen(data, gi, a, subscription, group.id === REPLACED_ISIP_R_GROUP_ID),
+          notifyStudentScreen(data, gi, a, subscription, true),
           widgets,
           () => notifyStudentWidget(data, a, subscription),
         );
       }
       case 'wa': {
         const { data, group } = await loadGroupData(groups, gi);
-        if (!validStudentButton(group.id, data, a, parts[3])) {
+        if (!validStudentButton(data, a, parts[3])) {
           return refreshedNotificationMenu(data, gi, group.id, chatId, widgets);
         }
         const student = data.students.find((item) => item.id === a);
@@ -520,7 +512,7 @@ async function buildScreen(action: string, chatId: number): Promise<BotScreen> {
           // Пустой список предметов означает «все».
           const store = getSubscriptionStore();
           const list = await chatSubscriptions(chatId, group.id);
-          const matches = matchingSubscriptions(list, group.id, data, a);
+          const matches = matchingSubscriptions(list, data, a);
           const storageId = matches[0]?.studentId ?? freeSubscriptionId(list, student.id);
           await store.save({
             chatId,
@@ -537,19 +529,19 @@ async function buildScreen(action: string, chatId: number): Promise<BotScreen> {
       }
       case 'ws': {
         const { data, group } = await loadGroupData(groups, gi);
-        if (!validStudentButton(group.id, data, a, parts[3])) {
+        if (!validStudentButton(data, a, parts[3])) {
           return refreshedNotificationMenu(data, gi, group.id, chatId, widgets);
         }
-        const matches = matchingSubscriptions(await chatSubscriptions(chatId, group.id), group.id, data, a);
+        const matches = matchingSubscriptions(await chatSubscriptions(chatId, group.id), data, a);
         return withWidget(
-          notifySubjectsScreen(data, gi, a, mergedSubscription(matches, a), group.id === REPLACED_ISIP_R_GROUP_ID),
+          notifySubjectsScreen(data, gi, a, mergedSubscription(matches, a), true),
           widgets,
           () => notifySubjectsWidget(data, a),
         );
       }
       case 'wt': {
         const { data, group } = await loadGroupData(groups, gi);
-        if (!validStudentButton(group.id, data, a, parts[4], b)) {
+        if (!validStudentButton(data, a, parts[4], b)) {
           return refreshedNotificationMenu(data, gi, group.id, chatId, widgets);
         }
         const student = data.students.find((item) => item.id === a);
@@ -558,7 +550,7 @@ async function buildScreen(action: string, chatId: number): Promise<BotScreen> {
         if (student && name) {
           const store = getSubscriptionStore();
           const list = await chatSubscriptions(chatId, group.id);
-          const matches = matchingSubscriptions(list, group.id, data, a);
+          const matches = matchingSubscriptions(list, data, a);
           const current = mergedSubscription(matches, a);
           const chosen = new Set(current?.subjects ?? []);
 
@@ -590,9 +582,9 @@ async function buildScreen(action: string, chatId: number): Promise<BotScreen> {
           }
         }
 
-        const matches = matchingSubscriptions(await chatSubscriptions(chatId, group.id), group.id, data, a);
+        const matches = matchingSubscriptions(await chatSubscriptions(chatId, group.id), data, a);
         const screen = withWidget(
-          notifySubjectsScreen(data, gi, a, mergedSubscription(matches, a), group.id === REPLACED_ISIP_R_GROUP_ID),
+          notifySubjectsScreen(data, gi, a, mergedSubscription(matches, a), true),
           widgets,
           () => notifySubjectsWidget(data, a),
         );
@@ -600,10 +592,10 @@ async function buildScreen(action: string, chatId: number): Promise<BotScreen> {
       }
       case 'wd': {
         const { data, group } = await loadGroupData(groups, gi);
-        if (!validStudentButton(group.id, data, a, parts[3])) {
+        if (!validStudentButton(data, a, parts[3])) {
           return refreshedNotificationMenu(data, gi, group.id, chatId, widgets);
         }
-        const matches = matchingSubscriptions(await chatSubscriptions(chatId, group.id), group.id, data, a);
+        const matches = matchingSubscriptions(await chatSubscriptions(chatId, group.id), data, a);
         for (const subscription of matches) {
           await getSubscriptionStore().remove(chatId, group.id, subscription.studentId);
         }
@@ -611,7 +603,6 @@ async function buildScreen(action: string, chatId: number): Promise<BotScreen> {
       }
       case 'wo': {
         const { data, group } = await loadGroupData(groups, gi);
-        if (group.id !== REPLACED_ISIP_R_GROUP_ID) return notificationMenu(data, gi, group.id, chatId, widgets);
         const list = await chatSubscriptions(chatId, group.id);
         const orphan = list.find((item) => item.studentId === a && studentNameKey(item.studentName) === parts[3]);
         const safelyMatched = orphan && data.students.some((item) =>

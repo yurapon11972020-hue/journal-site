@@ -45,7 +45,7 @@ export function lectureModeOf(lesson: ScheduleLesson): LectureMode | null {
 /** Время сайта расписания — местное время Сургута (UTC+5). */
 export function lectureStartAt(lesson: Pick<ScheduleLesson, 'date' | 'time'>): Date | null {
   const date = /^(\d{2})\.(\d{2})\.(\d{4})$/.exec(lesson.date);
-  const time = /^(\d{1,2}):(\d{2})(?:-|$)/.exec(lesson.time);
+  const time = /^(\d{1,2}):(\d{2})\s*(?:[-–—]|$)/.exec(lesson.time.trim());
   if (!date || !time) return null;
 
   const day = Number(date[1]);
@@ -82,7 +82,8 @@ function teacherNames(lesson: ScheduleLesson): string[] {
 }
 
 function eventKey(item: DueLecture): string {
-  const start = item.lesson.time.match(/^\d{1,2}:\d{2}/)?.[0] ?? item.lesson.time;
+  // «8:30» и «08:30» встречаются в расписании. Это одна пара.
+  const start = item.lesson.time.trim().match(/^\d{1,2}:\d{2}/)?.[0].padStart(5, '0');
   return crypto.createHash('sha256').update(JSON.stringify([
     item.mode,
     item.lesson.date,
@@ -127,7 +128,7 @@ export function lectureReminderText(item: DueLecture, now: Date, rooms: Map<stri
 
 /** Конец пары по строке «10:00-11:30»; null — в расписании только начало. */
 export function lectureEndAt(lesson: Pick<ScheduleLesson, 'date' | 'time'>): Date | null {
-  const end = /-\s*(\d{1,2}:\d{2})\s*$/.exec(lesson.time)?.[1];
+  const end = /[-–—]\s*(\d{1,2}:\d{2})\s*$/.exec(lesson.time)?.[1];
   return end ? lectureStartAt({ date: lesson.date, time: end }) : null;
 }
 
@@ -197,7 +198,7 @@ async function executeLectureReminders(now: Date, currentTime: () => Date): Prom
       try {
         delivery = await sendLectureReminder(chatId, item, sendAt, rooms);
       } catch (error) {
-        console.error(`[лекции] Не удалось отправить напоминание в чат ${chatId}:`, error);
+        console.error('[лекции] Не удалось отправить напоминание:', error);
       }
 
       if (delivery === 'unknown') {
@@ -217,7 +218,7 @@ async function executeLectureReminders(now: Date, currentTime: () => Date): Prom
       } catch (error) {
         // Telegram уже принял сообщение. Резервирование оставляем до конца
         // окна напоминания, чтобы следующий тик не прислал его повторно.
-        console.error(`[лекции] Сообщение отправлено, но отметка в базе не сохранилась для чата ${chatId}:`, error);
+        console.error('[лекции] Сообщение отправлено, но отметка в базе не сохранилась:', error);
       }
     }
   }

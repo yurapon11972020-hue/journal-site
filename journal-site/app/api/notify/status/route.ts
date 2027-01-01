@@ -23,14 +23,18 @@ export async function GET() {
     let subscriptions = 0;
     let watched = 0;
 
-    for (const group of groups) {
-      subscriptions += (await store.listByGroup(group.id)).length;
-      if (await store.readSnapshot(group.id)) {
-        watched += 1;
+    if (store.counts) {
+      ({ subscriptions, watched } = await store.counts(groups.map((group) => group.id)));
+    } else {
+      for (const group of groups) {
+        subscriptions += (await store.listByGroup(group.id)).length;
+        if (await store.readSnapshot(group.id)) watched += 1;
       }
     }
 
     const lastCheck = lastGradeWatchRun();
+    const skipped = lastCheck?.skipped.length ?? 0;
+    const pending = lastCheck?.results.reduce((sum, item) => sum + (item.pending ?? 0), 0) ?? 0;
     return NextResponse.json({
       ok: true,
       storage: configured ? 'база' : 'память',
@@ -46,23 +50,26 @@ export async function GET() {
         at: new Date(lastCheck.at).toISOString(),
         groups: lastCheck.results.length,
         sent: lastCheck.results.reduce((sum, item) => sum + item.messages, 0),
-        pending: lastCheck.results.reduce((sum, item) => sum + (item.pending ?? 0), 0),
+        pending, skipped,
+        failed: lastCheck.results.reduce((sum, item) => sum + (item.failed ?? 0), 0),
+        uncertain: lastCheck.results.reduce((sum, item) => sum + (item.uncertain ?? 0), 0),
+        baselines: lastCheck.results.filter((item) => item.baseline).length,
       } : null,
       next_step:
-        watched < groups.length
+        skipped || pending
+          ? 'Часть групп или отметок ждёт повторной проверки.'
+          : !lastCheck || watched < groups.length
           ? 'Часть групп ещё не в снимке — подожди очередное обновление журнала (до 5 минут).'
           : 'Всё готово: изменения в журнале будут доходить до подписчиков.',
     });
-  } catch (error) {
-    const message = error instanceof Error ? error.message : 'Неизвестная ошибка';
-
+  } catch {
     return NextResponse.json(
       {
         ok: false,
         storage: configured ? 'база' : 'память',
-        error: message,
+        error: 'Не удалось проверить журналы и подписки.',
         next_step: configured
-          ? 'Проверь DATABASE_URL в Render → Environment: строка должна начинаться с postgresql:// и заканчиваться ?sslmode=require'
+          ? 'Проверь доступность источников и лимиты базы данных.'
           : 'Добавь DATABASE_URL в Render → Environment.',
       },
       { status: 500 },
